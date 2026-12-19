@@ -593,6 +593,7 @@ mod tests {
             owner: "example-org".to_owned(),
             name: "example-repo".to_owned(),
             visibility: crate::config::Visibility::Public,
+            require_merge_queue: false,
             disabled_rules: disabled,
         }
     }

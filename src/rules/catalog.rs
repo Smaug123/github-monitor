@@ -208,10 +208,17 @@ pub fn default_rules() -> Vec<Rule> {
 }
 
 /// Every rule that *could* apply to a repo before `disabled_rules` filtering:
-/// the default set plus the per-repo `ST009`. This is the authoritative set of
+/// the default set plus per-repo checks. This is the authoritative set of
 /// valid IDs a `disabled_rules` entry may name.
 fn candidate_rules_for_repo(repo: &RepoConfig) -> Vec<Rule> {
     let mut rules = default_rules();
+    if repo.require_merge_queue {
+        rules.push(Rule::new(
+            "RS014",
+            "The default branch requires a merge queue",
+            RuleKind::Ruleset(RulesetCheck::RulesetRequiresMergeQueue),
+        ));
+    }
     let expect_private = matches!(repo.visibility, Visibility::Private);
     rules.push(Rule::new(
         "ST009",

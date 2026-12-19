@@ -26,6 +26,7 @@ pub enum RulesetCheck {
     RulesetRestrictsDeletions,
     RulesetRequiresSignedCommits,
     RulesetRequiresPullRequest,
+    RulesetRequiresMergeQueue,
     RulesetRestrictsMergeMethods {
         allowed: Vec<MergeMethod>,
     },
@@ -104,6 +105,9 @@ pub(super) fn evaluate(rule: &RulesetCheck, facts: &RepoFacts) -> RuleResult {
             RulesetRuleType::RequiredSignatures,
             "required_signatures",
         ),
+        RulesetCheck::RulesetRequiresMergeQueue => {
+            ruleset_rule_presence_result(facts, RulesetRuleType::MergeQueue, "merge_queue")
+        }
         RulesetCheck::RulesetRequiresPullRequest => {
             ruleset_rule_presence_result(facts, RulesetRuleType::PullRequest, "pull_request")
         }

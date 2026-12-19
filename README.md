@@ -85,6 +85,8 @@ visibility = "private"
 
 `visibility` is `"public"` or `"private"`, and defaults to `"public"` when omitted. Capitalisation or any other string is rejected at parse time.
 
+Set `require_merge_queue = true` on a repository to require a merge queue on its default branch (RS014). Omitting it leaves the choice open. This check is read-only, even under `--fix`.
+
 The config also accepts an optional `disabled_rules` field listing rule IDs to skip for that repo:
 
 ```toml
@@ -252,6 +254,7 @@ The default rule set is currently fixed in code.
 | `RS005` | Active branch rulesets require linear history |
 | `RS006` | Active branch rulesets prevent force pushes |
 | `RS007` | The repo uses rulesets instead of legacy branch protection |
+| `RS014` | An active ruleset requires a merge queue on the default branch (opt-in) |
 | `WF001` | At least one workflow runs on pushes to the default branch |
 | `WF002` | GitHub Actions and reusable workflow references are pinned to 40-character commit SHAs, and `docker://` actions to sha256 digests |
 | `WF003` | `pull_request_target` workflows do not use `actions/checkout` |

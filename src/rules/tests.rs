@@ -476,6 +476,7 @@ fn rule_kind_strategy() -> impl Strategy<Value = RuleKind> {
             RulesetCheck::RulesetRequiresSignedCommits
         )),
         Just(RuleKind::Ruleset(RulesetCheck::RulesetRequiresPullRequest)),
+        Just(RuleKind::Ruleset(RulesetCheck::RulesetRequiresMergeQueue)),
         proptest::collection::vec(merge_method_strategy(), 0..4).prop_map(|allowed| {
             RuleKind::Ruleset(RulesetCheck::RulesetRestrictsMergeMethods { allowed })
         }),
@@ -732,6 +733,7 @@ fn repo_config_with_visibility(visibility: Visibility) -> RepoConfig {
         owner: "example-org".to_owned(),
         name: "example-repo".to_owned(),
         visibility,
+        require_merge_queue: false,
         disabled_rules: None,
     }
 }
@@ -3601,4 +3603,53 @@ fn supersedes_status_check_unions_contexts_across_rulesets() {
     };
 
     legacy_protection_superseded_by_rulesets(&legacy, &facts).expect("union covers");
+}
+
+#[test]
+fn rs014_only_applies_when_requested() {
+    let mut repo = repo_config_with_visibility(Visibility::Public);
+    assert!(
+        rules_for_repo(&repo)
+            .iter()
+            .all(|r| r.id.as_str() != "RS014")
+    );
+    repo = toml::from_str("owner = 'o'\nname = 'r'\nrequire_merge_queue = true").unwrap();
+    assert!(
+        rules_for_repo(&repo)
+            .iter()
+            .any(|r| r.id.as_str() == "RS014")
+    );
+    repo.disabled_rules = Some(vec!["RS014".into()]);
+    assert!(unknown_disabled_rule_ids(&repo).is_empty());
+    assert!(
+        rules_for_repo(&repo)
+            .iter()
+            .all(|r| r.id.as_str() != "RS014")
+    );
+}
+
+proptest! {
+    #[test]
+    fn rs014_requires_an_applicable_queue(
+        cases in prop::collection::vec((any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()), 0..20)
+    ) {
+        let config: RepoConfig = toml::from_str("owner = 'o'\nname = 'r'\nrequire_merge_queue = true").unwrap();
+        let rule = rules_for_repo(&config).into_iter().find(|r| r.id.as_str() == "RS014").unwrap();
+        let mut facts = good_fixture();
+        let template = facts.rulesets[0].clone();
+        facts.rulesets = cases.iter().map(|&(branch, active, included, queue)| {
+            let mut set = template.clone();
+            if !branch { set.target = RulesetTarget::Tag; }
+            if !active { set.enforcement = RulesetEnforcement::Evaluate; }
+            if !included {
+                set.conditions.as_mut().unwrap().ref_name.as_mut().unwrap().exclude.push("refs/heads/main".into());
+            }
+            if queue {
+                set.rules.push(RulesetRule::parameterless(RulesetRuleType::MergeQueue));
+            }
+            set
+        }).collect();
+        let expected = cases.contains(&(true, true, true, true));
+        prop_assert_eq!(rule.evaluate(&facts).result == RuleResult::Pass, expected);
+    }
 }
