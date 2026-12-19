@@ -57,6 +57,8 @@ The TOML file selects which repositories to audit. The CLI looks up the installa
 
 Ordinary audits never request write access. GitHub can [hide ruleset bypass actors](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset) without ruleset write access. When that list is missing, RS004 reports unknown as an error (exit code 1) unless a visible bypass already proves failure. Older snapshots can also omit an empty list. An explicit `"bypass_actors": []` records a known empty list. The fixer refuses to replace a ruleset with hidden bypass actors or remove legacy admin enforcement when it cannot verify equivalent protection.
 
+For ST001–ST006, GitHub's REST API can omit merge settings even with Administration read. If any are missing, the CLI makes one [GraphQL repository query](https://docs.github.com/en/graphql/reference/repos#repository) using the same audit permissions. It fills only missing settings and preserves explicit REST values. If the query fails, returns errors or identifies a different repository, unresolved settings remain unknown and their rules report errors. Offline runs use only the saved facts.
+
 Alternatively, set `GITHUB_TOKEN` alone. The CLI uses that token as supplied and cannot narrow its permissions. Use a read-only token for audits. App credentials take precedence.
 
 ## CLI Reference
@@ -293,7 +295,8 @@ The default rule set is currently fixed in code.
 | `ST002` | `delete_branch_on_merge = true` |
 | `ST003` | `allow_update_branch = true` |
 | `ST004` | `allow_merge_commit = false` |
-| `ST005` | `allow_rebase_merge = true` |
+| `ST005` | `allow_rebase_merge = false` |
+| `ST006` | `allow_squash_merge = true` |
 | `ST009` | Repository visibility matches the `visibility` field in config |
 | `ST010` | `default_workflow_permissions = "read"` (GITHUB_TOKEN defaults to read-only) |
 

@@ -257,6 +257,105 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
     }
 
     #[test]
+    fn missing_merge_settings_share_the_read_only_app_token() {
+        use crate::github::client::GitHubClient;
+
+        let server = TestServer::spawn(vec![
+            ExpectedRequest::new("GET", "/repos/org/repo/installation", 200, r#"{"id":42}"#),
+            ExpectedRequest::new(
+                "POST",
+                "/app/installations/42/access_tokens",
+                201,
+                r#"{"token":"read","expires_at":"2099-01-01T00:00:00Z"}"#,
+            ),
+            ExpectedRequest::new(
+                "GET",
+                "/repos/org/repo",
+                200,
+                r#"{"name":"repo","default_branch":"main","private":false,"archived":false,"disabled":false}"#,
+            ),
+            ExpectedRequest::new(
+                "POST",
+                "/graphql",
+                200,
+                r#"{"data":{"repository":{
+                    "nameWithOwner":"Org/Repo","autoMergeAllowed":true,"deleteBranchOnMerge":true,
+                    "allowUpdateBranch":true,"mergeCommitAllowed":false,"rebaseMergeAllowed":false,
+                    "squashMergeAllowed":true
+                }}}"#,
+            ),
+        ]);
+        let auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
+        let mut client = GitHubClient::with_auth_and_base_url(auth, server.base_url());
+        let repo = client.get_repo(&RepoRef::new("org", "repo")).unwrap();
+        assert_eq!(repo.allow_auto_merge, Some(true));
+        assert_eq!(repo.delete_branch_on_merge, Some(true));
+        assert_eq!(repo.allow_update_branch, Some(true));
+        assert_eq!(repo.allow_merge_commit, Some(false));
+        assert_eq!(repo.allow_rebase_merge, Some(false));
+        assert_eq!(repo.allow_squash_merge, Some(true));
+
+        let requests = server.into_recorded();
+        assert_eq!(requests[1].body, audit_request("repo"));
+        for request in &requests[2..] {
+            assert_eq!(
+                header_value(&request.headers, "authorization").as_deref(),
+                Some("Bearer read")
+            );
+        }
+        assert_eq!(
+            requests[3].body["variables"],
+            serde_json::json!({"owner":"org","name":"repo"})
+        );
+        assert!(
+            requests[3].body["query"]
+                .as_str()
+                .unwrap()
+                .trim_start()
+                .starts_with("query")
+        );
+    }
+
+    #[test]
+    fn merge_settings_skip_complete_rest_and_preserve_partial_rest_on_failure() {
+        use crate::github::client::GitHubClient;
+
+        for (status, body) in [(403, "{}"), (200, "invalid JSON")] {
+            let server = TestServer::spawn(vec![
+                ExpectedRequest::new(
+                    "GET",
+                    "/repos/org/complete",
+                    200,
+                    r#"{"name":"complete","default_branch":"main","private":false,
+                        "archived":false,"disabled":false,"allow_auto_merge":false,
+                        "delete_branch_on_merge":false,"allow_update_branch":false,
+                        "allow_merge_commit":false,"allow_rebase_merge":false,
+                        "allow_squash_merge":true}"#,
+                ),
+                ExpectedRequest::new(
+                    "GET",
+                    "/repos/org/partial",
+                    200,
+                    r#"{"name":"partial","default_branch":"main","private":false,
+                        "archived":false,"disabled":false,"allow_auto_merge":false}"#,
+                ),
+                ExpectedRequest::new("POST", "/graphql", status, body),
+            ]);
+            let mut client =
+                GitHubClient::with_base_url(GitHubToken::new("token"), server.base_url());
+            let complete = client.get_repo(&RepoRef::new("org", "complete")).unwrap();
+            assert_eq!(complete.allow_squash_merge, Some(true));
+            let partial = client.get_repo(&RepoRef::new("org", "partial")).unwrap();
+            assert_eq!(partial.allow_auto_merge, Some(false));
+            assert_eq!(partial.allow_squash_merge, None);
+            assert_eq!(
+                server.into_recorded()[2].body["variables"]["name"],
+                "partial"
+            );
+        }
+    }
+
+    #[test]
     fn app_auth_caches_token_for_subsequent_calls_to_same_repo() {
         let server = TestServer::spawn(vec![
             ExpectedRequest::new("GET", "/repos/owner/repo/installation", 200, r#"{"id":7}"#),
@@ -745,7 +844,10 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
 
     impl Drop for TestServer {
         fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
+            // A failed assertion may leave the server waiting for another request.
+            if !thread::panicking()
+                && let Some(handle) = self.handle.take()
+            {
                 let _ = handle.join();
             }
         }
