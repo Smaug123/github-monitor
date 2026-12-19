@@ -270,6 +270,7 @@ The default rule set is currently fixed in code.
 | `NX001` | `flake.nix` exists |
 | `NX002` | The flake has observable check coverage |
 | `NX003` | Repositories with a root `Cargo.toml` do not use `DeterminateSystems/magic-nix-cache-action` in any job. Other repositories skip this rule. |
+| `NX004` | Every PR or merge-group job running `nix build` configures read-only Cachix before the first build, in every language. |
 | `FL001` | `.envrc` exists |
 | `FL002` | `AGENTS.md` exists |
 | `FL003` | `CLAUDE.md` exists |
@@ -280,6 +281,22 @@ The default rule set is currently fixed in code.
 | `ST005` | `allow_rebase_merge = true` |
 | `ST009` | Repository visibility matches the `visibility` field in config |
 | `ST010` | `default_workflow_permissions = "read"` (GITHUB_TOKEN defaults to read-only) |
+
+### Read-only Cachix for review builds
+
+NX004 checks `pull_request`, `pull_request_target` and `merge_group` workflows. Each job that builds with Nix needs its own unconditional reader before its first build. For example, after installing Nix, use these steps for a public cache.
+
+```yaml
+- uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+  with:
+    name: smaug123
+    skipPush: true
+- run: nix build
+```
+
+Keep `authToken`, `signingKey` and explicit `cachix push` commands in a separate publishing job restricted to trusted events. Leave `skipAddingSubstituter` unset or false. The same simple push and dispatch guards as WF006 exclude publishing jobs and steps.
+
+The rule recognizes direct commands in workflow `run` blocks, including pipelines and command lists. It skips repositories without a matching build. It cannot inspect external scripts or reusable workflows, evaluate arbitrary shell or Actions expressions, or verify cache hits. Both rules are read-only. Use `disabled_rules` to turn either one off independently.
 
 ## Current Limitations
 
