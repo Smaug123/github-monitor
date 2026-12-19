@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ureq::{Agent, Error as UreqError};
 
 use crate::github::client::{GITHUB_API_VERSION, USER_AGENT};
-use crate::types::RepoRef;
+use crate::types::{RepoName, RepoRef};
 
 const JWT_BACKDATE_SECONDS: u64 = 60;
 const JWT_LIFETIME_SECONDS: u64 = 9 * 60;
@@ -119,11 +119,40 @@ pub fn mint_jwt(
     })
 }
 
+/// GitHub defaults missing repositories or permissions to the entire
+/// installation's grant for that field. Always specify both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TokenScope {
+    Audit,
+    Administration,
+    Contents,
+    Workflows,
+    ReadPullRequests,
+    WritePullRequests,
+}
+
+impl TokenScope {
+    fn request(self, name: &RepoName) -> serde_json::Value {
+        use serde_json::json;
+        let permissions = match self {
+            Self::Audit => json!({"administration": "read", "contents": "read"}),
+            Self::Administration => json!({"administration": "write"}),
+            Self::Contents => json!({"contents": "write"}),
+            Self::Workflows => json!({"contents": "write", "workflows": "write"}),
+            Self::ReadPullRequests => json!({"pull_requests": "read"}),
+            Self::WritePullRequests => json!({"pull_requests": "write"}),
+        };
+        json!({"repositories": [name], "permissions": permissions})
+    }
+}
+
 pub fn fetch_installation_token(
     agent: &Agent,
     base_url: &str,
     jwt: &str,
     installation_id: InstallationId,
+    repository: &RepoName,
+    scope: TokenScope,
 ) -> Result<InstallationToken, AppAuthError> {
     let url = format!("{base_url}/app/installations/{installation_id}/access_tokens");
     let response = agent
@@ -135,7 +164,7 @@ pub fn fetch_installation_token(
         .header("Authorization", format!("Bearer {jwt}"))
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .header("User-Agent", USER_AGENT)
-        .send_empty()
+        .send_json(scope.request(repository))
         .map_err(|source| AppAuthError::Request {
             url: url.clone(),
             source: source.to_string(),
@@ -285,6 +314,7 @@ where
 
 #[derive(Debug)]
 pub enum AppAuthError {
+    FixScopeInAudit,
     InvalidPrivateKey {
         source: String,
     },
@@ -309,6 +339,9 @@ pub enum AppAuthError {
 impl fmt::Display for AppAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FixScopeInAudit => {
+                f.write_str("refusing to request fix permissions during an audit")
+            }
             Self::InvalidPrivateKey { source } => {
                 write!(f, "failed to parse GitHub App private key: {source}")
             }
@@ -463,6 +496,27 @@ HwIDAQAB\n\
         assert!(!token.needs_refresh(now));
     }
 
+    proptest! {
+        #[test]
+        fn token_requests_name_one_repository_and_only_the_required_permissions(
+            name in "[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
+        ) {
+            use serde_json::json;
+            for (scope, permissions) in [
+                (TokenScope::Audit, json!({"administration":"read", "contents":"read"})),
+                (TokenScope::Administration, json!({"administration":"write"})),
+                (TokenScope::ReadPullRequests, json!({"pull_requests":"read"})),
+                (TokenScope::WritePullRequests, json!({"pull_requests":"write"})),
+                (TokenScope::Contents, json!({"contents":"write"})),
+                (TokenScope::Workflows, json!({"contents":"write","workflows":"write"})),
+            ] {
+                prop_assert_eq!(scope.request(&RepoName::new(&name)), json!({
+                    "repositories":[name], "permissions":permissions
+                }));
+            }
+        }
+    }
+
     #[test]
     fn fetch_installation_token_uses_server_expires_at() {
         let server = TestServer::spawn(vec![ExpectedRequest::new(
@@ -478,6 +532,8 @@ HwIDAQAB\n\
             &server.base_url(),
             "test.jwt.value",
             InstallationId(12345),
+            &RepoName::new("repo"),
+            TokenScope::Audit,
         )
         .unwrap();
 
@@ -509,8 +565,15 @@ HwIDAQAB\n\
         )]);
         let agent: Agent = Agent::config_builder().build().into();
 
-        let error = fetch_installation_token(&agent, &server.base_url(), "jwt", InstallationId(1))
-            .unwrap_err();
+        let error = fetch_installation_token(
+            &agent,
+            &server.base_url(),
+            "jwt",
+            InstallationId(1),
+            &RepoName::new("repo"),
+            TokenScope::Audit,
+        )
+        .unwrap_err();
 
         match error {
             AppAuthError::MalformedExpiresAt { value } => assert_eq!(value, "not a date"),
@@ -530,8 +593,15 @@ HwIDAQAB\n\
         // override inside fetch_installation_token routes 4xx through UnexpectedStatus.
         let agent: Agent = Agent::config_builder().build().into();
 
-        let error = fetch_installation_token(&agent, &server.base_url(), "x", InstallationId(9))
-            .unwrap_err();
+        let error = fetch_installation_token(
+            &agent,
+            &server.base_url(),
+            "x",
+            InstallationId(9),
+            &RepoName::new("repo"),
+            TokenScope::Audit,
+        )
+        .unwrap_err();
 
         match error {
             AppAuthError::UnexpectedStatus { status, body, .. } => {

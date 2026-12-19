@@ -14,7 +14,7 @@ use ureq::http::Response;
 use ureq::http::header::HeaderMap;
 use ureq::{Agent, Body, Error as UreqError};
 
-use crate::github::app_auth::AppAuthError;
+use crate::github::app_auth::{AppAuthError, TokenScope};
 use crate::github::auth::GitHubAuth;
 use crate::github::types::{
     BranchProtection, CommitRef, CreateGitReference, CreatePullRequest, ForkPrApprovalPermission,
@@ -172,20 +172,29 @@ impl GitHubClient {
 
     #[cfg(test)]
     pub fn with_base_url(token: GitHubToken, base_url: impl Into<String>) -> Self {
+        Self::with_auth_and_base_url(GitHubAuth::token(token), base_url)
+    }
+
+    #[cfg(test)]
+    pub fn with_auth_and_base_url(auth: GitHubAuth, base_url: impl Into<String>) -> Self {
         Self {
             api_base_url: base_url.into(),
-            ..Self::new(token)
+            ..Self::with_auth(auth)
         }
     }
 
-    fn auth_header(&mut self, repo: &RepoRef) -> Result<String, GitHubClientError> {
+    fn auth_header(
+        &mut self,
+        repo: &RepoRef,
+        scope: TokenScope,
+    ) -> Result<String, GitHubClientError> {
         let Self {
             auth,
             agent,
             api_base_url,
             ..
         } = self;
-        auth.resolve_bearer(repo, agent, api_base_url, SystemTime::now())
+        auth.resolve_bearer(repo, scope, agent, api_base_url, SystemTime::now())
             .map_err(|source| GitHubClientError::Auth { source })
     }
 
@@ -205,8 +214,9 @@ impl GitHubClient {
         repo: &RepoRef,
         ruleset_id: u64,
     ) -> Result<Ruleset, GitHubClientError> {
-        self.get_json(
+        self.get_json_with_scope(
             repo,
+            self.auth.ruleset_scope(),
             &format!("{}/repos/{repo}/rulesets/{ruleset_id}", self.api_base_url),
         )
     }
@@ -219,6 +229,7 @@ impl GitHubClient {
     ) -> Result<Ruleset, GitHubClientError> {
         self.put_json(
             repo,
+            TokenScope::Administration,
             &format!("{}/repos/{repo}/rulesets/{ruleset_id}", self.api_base_url),
             update,
         )
@@ -231,6 +242,7 @@ impl GitHubClient {
     ) -> Result<Ruleset, GitHubClientError> {
         self.post_json(
             repo,
+            TokenScope::Administration,
             &format!("{}/repos/{repo}/rulesets", self.api_base_url),
             create,
         )
@@ -259,6 +271,7 @@ impl GitHubClient {
         let encoded_branch = percent_encode_path_segment(&branch.to_string());
         self.send_delete(
             repo,
+            TokenScope::Administration,
             &format!(
                 "{}/repos/{repo}/branches/{encoded_branch}/protection",
                 self.api_base_url
@@ -308,6 +321,7 @@ impl GitHubClient {
     ) -> Result<(), GitHubClientError> {
         self.send_put(
             repo,
+            TokenScope::Administration,
             &format!(
                 "{}/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
                 self.api_base_url
@@ -351,6 +365,7 @@ impl GitHubClient {
     ) -> Result<GitReference, GitHubClientError> {
         self.post_json(
             repo,
+            TokenScope::Contents,
             &format!("{}/repos/{repo}/git/refs", self.api_base_url),
             create,
         )
@@ -364,6 +379,7 @@ impl GitHubClient {
         let encoded_reference = percent_encode_path(reference);
         self.send_delete(
             repo,
+            TokenScope::Contents,
             &format!(
                 "{}/repos/{repo}/git/refs/{encoded_reference}",
                 self.api_base_url
@@ -427,7 +443,13 @@ impl GitHubClient {
         update: &UpdateRepositoryFile,
     ) -> Result<(), GitHubClientError> {
         let url = contents_url(&self.api_base_url, repo, path.as_repo_path(), None);
-        self.put_json::<serde_json::Value, _>(repo, &url, update)
+        let scope = match path.as_repo_path().segments.as_slice() {
+            [github, workflows, ..] if github == ".github" && workflows == "workflows" => {
+                TokenScope::Workflows
+            }
+            _ => TokenScope::Contents,
+        };
+        self.put_json::<serde_json::Value, _>(repo, scope, &url, update)
             .map(|_| ())
     }
 
@@ -438,6 +460,7 @@ impl GitHubClient {
     ) -> Result<PullRequest, GitHubClientError> {
         self.post_json(
             repo,
+            TokenScope::WritePullRequests,
             &format!("{}/repos/{repo}/pulls", self.api_base_url),
             create,
         )
@@ -468,7 +491,8 @@ impl GitHubClient {
                 percent_encode_query_value(base_branch)
             ));
         }
-        let pulls: Vec<PullRequest> = self.get_json(repo, &url)?;
+        let pulls: Vec<PullRequest> =
+            self.get_json_with_scope(repo, TokenScope::ReadPullRequests, &url)?;
         Ok(pulls.into_iter().next())
     }
 
@@ -491,7 +515,16 @@ impl GitHubClient {
     where
         T: DeserializeOwned,
     {
-        let mut response = self.send_get(repo, url)?;
+        self.get_json_with_scope(repo, TokenScope::Audit, url)
+    }
+
+    fn get_json_with_scope<T: DeserializeOwned>(
+        &mut self,
+        repo: &RepoRef,
+        scope: TokenScope,
+        url: &str,
+    ) -> Result<T, GitHubClientError> {
+        let mut response = self.send_get(repo, scope, url)?;
         response
             .body_mut()
             .read_json()
@@ -528,7 +561,7 @@ impl GitHubClient {
         let mut next_page = Some(first_page_url.to_owned());
 
         while let Some(page_url) = next_page {
-            let mut response = self.send_get(repo, &page_url)?;
+            let mut response = self.send_get(repo, TokenScope::Audit, &page_url)?;
             next_page = response
                 .headers()
                 .get("link")
@@ -572,6 +605,7 @@ impl GitHubClient {
     fn post_json<T, B>(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
         body: &B,
     ) -> Result<T, GitHubClientError>
@@ -579,7 +613,7 @@ impl GitHubClient {
         T: DeserializeOwned,
         B: Serialize,
     {
-        let mut response = self.send_post(repo, url, body)?;
+        let mut response = self.send_post(repo, scope, url, body)?;
         response
             .body_mut()
             .read_json()
@@ -592,6 +626,7 @@ impl GitHubClient {
     fn put_json<T, B>(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
         body: &B,
     ) -> Result<T, GitHubClientError>
@@ -599,7 +634,7 @@ impl GitHubClient {
         T: DeserializeOwned,
         B: Serialize,
     {
-        let mut response = self.send_put(repo, url, body)?;
+        let mut response = self.send_put(repo, scope, url, body)?;
         response
             .body_mut()
             .read_json()
@@ -609,12 +644,17 @@ impl GitHubClient {
             })
     }
 
-    fn send_get(&mut self, repo: &RepoRef, url: &str) -> Result<Response<Body>, GitHubClientError> {
+    fn send_get(
+        &mut self,
+        repo: &RepoRef,
+        scope: TokenScope,
+        url: &str,
+    ) -> Result<Response<Body>, GitHubClientError> {
         let mut retries = 0;
 
         loop {
             self.sleep_for_rate_limit_if_needed();
-            let bearer = self.auth_header(repo)?;
+            let bearer = self.auth_header(repo, scope)?;
 
             match self.call_once(url, &bearer) {
                 Ok(mut response) => {
@@ -666,21 +706,26 @@ impl GitHubClient {
     where
         B: Serialize,
     {
-        self.send_serialized_mutation(repo, url, body, |client, url, bearer, body| {
-            client.call_patch_once(url, bearer, body)
-        })
+        self.send_serialized_mutation(
+            repo,
+            TokenScope::Administration,
+            url,
+            body,
+            |client, url, bearer, body| client.call_patch_once(url, bearer, body),
+        )
     }
 
     fn send_post<B>(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
         body: &B,
     ) -> Result<Response<Body>, GitHubClientError>
     where
         B: Serialize,
     {
-        self.send_serialized_mutation(repo, url, body, |client, url, bearer, body| {
+        self.send_serialized_mutation(repo, scope, url, body, |client, url, bearer, body| {
             client.call_post_once(url, bearer, body)
         })
     }
@@ -688,13 +733,14 @@ impl GitHubClient {
     fn send_put<B>(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
         body: &B,
     ) -> Result<Response<Body>, GitHubClientError>
     where
         B: Serialize,
     {
-        self.send_serialized_mutation(repo, url, body, |client, url, bearer, body| {
+        self.send_serialized_mutation(repo, scope, url, body, |client, url, bearer, body| {
             client.call_put_once(url, bearer, body)
         })
     }
@@ -702,9 +748,10 @@ impl GitHubClient {
     fn send_delete(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
     ) -> Result<Response<Body>, GitHubClientError> {
-        self.send_mutation(repo, url, |client, url, bearer| {
+        self.send_mutation(repo, scope, url, |client, url, bearer| {
             client.call_delete_once(url, bearer)
         })
     }
@@ -712,6 +759,7 @@ impl GitHubClient {
     fn send_serialized_mutation<B, F>(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
         body: &B,
         call: F,
@@ -721,7 +769,7 @@ impl GitHubClient {
         F: FnOnce(&Self, &str, &str, &B) -> Result<Response<Body>, UreqError>,
     {
         self.sleep_for_rate_limit_if_needed();
-        let bearer = self.auth_header(repo)?;
+        let bearer = self.auth_header(repo, scope)?;
 
         match call(self, url, &bearer, body) {
             Ok(response) => self.validate_success_response(url, response),
@@ -735,6 +783,7 @@ impl GitHubClient {
     fn send_mutation<F>(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         url: &str,
         call: F,
     ) -> Result<Response<Body>, GitHubClientError>
@@ -742,7 +791,7 @@ impl GitHubClient {
         F: FnOnce(&Self, &str, &str) -> Result<Response<Body>, UreqError>,
     {
         self.sleep_for_rate_limit_if_needed();
-        let bearer = self.auth_header(repo)?;
+        let bearer = self.auth_header(repo, scope)?;
 
         match call(self, url, &bearer) {
             Ok(response) => self.validate_success_response(url, response),

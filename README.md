@@ -43,7 +43,21 @@ cargo run -- --config tests/fixtures/repos.toml --snapshot-load tests/fixtures
 
 ## What You Need
 
-For live runs: `GITHUB_TOKEN` with enough access to read repository metadata, rulesets, git trees, and repository file contents for the repos being audited
+For live runs, set both `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_PATH` to use a GitHub App. Install it on the configured repositories. Keep the PEM file outside the checkout and restrict access to the service account. This CLI needs neither an active webhook nor device flow.
+
+The TOML file selects which repositories to audit. The CLI looks up the installation for each configured repository and requests [installation tokens](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) for that repository alone. It caches and renews them separately by repository and permission set. A refused token request fails without retrying with broader permissions.
+
+| Operation | Requested repository permissions |
+| --- | --- |
+| Audit, including `--snapshot-save` | Administration and Contents read |
+| Ruleset details in `--fix`, repository settings and protection changes | Administration write |
+| Branch changes and ordinary file edits | Contents write |
+| Workflow file edits | Contents and Workflows write |
+| Finding or opening a pull request | Pull requests read or write, respectively |
+
+Ordinary audits never request write access. GitHub can [hide ruleset bypass actors](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset) without ruleset write access. When that list is missing, RS004 reports unknown as an error (exit code 1) unless a visible bypass already proves failure. Older snapshots can also omit an empty list. An explicit `"bypass_actors": []` records a known empty list. The fixer refuses to replace a ruleset with hidden bypass actors or remove legacy admin enforcement when it cannot verify equivalent protection.
+
+Alternatively, set `GITHUB_TOKEN` alone. The CLI uses that token as supplied and cannot narrow its permissions. Use a read-only token for audits. App credentials take precedence.
 
 ## CLI Reference
 
@@ -52,6 +66,7 @@ There is no built-in `--help` flag yet. These are the supported arguments:
 | Flag | Required | Meaning |
 | --- | --- | --- |
 | `--config <path>` | yes | TOML file listing repos to audit |
+| `--fix` | no | Execute supported repairs and audit again. Requires write access for the affected operations. |
 | `--snapshot-load <dir>` | no | Load repo facts from JSON snapshots under `<dir>` instead of calling GitHub |
 | `--snapshot-save <dir>` | no | Fetch live repo facts from GitHub and save snapshots under `<dir>` |
 | `--format <text\|json\|loki>` | no | Output format. Defaults to `text` |
@@ -61,7 +76,7 @@ There is no built-in `--help` flag yet. These are the supported arguments:
 Notes:
 
 - `--snapshot-load` and `--snapshot-save` are mutually exclusive.
-- If you do not use `--snapshot-load`, `GITHUB_TOKEN` is required.
+- Offline `--snapshot-load` runs require no credentials and cannot be combined with `--fix`.
 - `--snapshot-save` still performs a live GitHub audit before writing snapshots.
 
 ## Config File Format
