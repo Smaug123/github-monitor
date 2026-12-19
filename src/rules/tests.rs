@@ -3769,3 +3769,20 @@ proptest! {
         prop_assert_eq!(passes(WorkflowCheck::WorkflowHasRequiredChecksComplete), pr && eligible && correct_name && enforces);
     }
 }
+
+#[test]
+fn wf004_rejects_a_gate_action_that_can_be_skipped() {
+    let mut facts = queued_facts();
+    let mut step = check_required_lite_step();
+    step.condition = Some("github.event_name == 'pull_request'".into());
+    let mut file = required_checks_workflow(Some("always()"), vec![step]);
+    file.workflow.triggers.merge_group = Some(TriggerFilter::default());
+    facts.workflows.push(file);
+    assert!(matches!(
+        evaluate(
+            &RuleKind::Workflow(WorkflowCheck::WorkflowHasRequiredChecksComplete),
+            &facts
+        ),
+        RuleResult::Fail { .. }
+    ));
+}

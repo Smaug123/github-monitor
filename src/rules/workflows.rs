@@ -331,6 +331,13 @@ fn reports_check(facts: &RepoFacts, event: CheckEvent, check_name: &str) -> bool
     })
 }
 
+/// Only the standard aggregator has a known enforcement contract. A custom
+/// check or a missing event must never authorize a queued RS012 repair.
+pub(crate) fn queued_check_is_enforced(facts: &RepoFacts, context: &str) -> bool {
+    context == REQUIRED_CHECKS_JOB_NAME
+        && evaluate_required_checks_complete(facts) == RuleResult::Pass
+}
+
 fn evaluate_required_checks_complete(facts: &RepoFacts) -> RuleResult {
     let pr = evaluate_gate(facts, CheckEvent::PullRequest);
     if pr == RuleResult::Pass && default_branch_has_merge_queue(facts) {
@@ -443,6 +450,13 @@ fn aggregator_job_problems(
         .find(|step| step_uses_action(step, REQUIRED_CHECKS_ACTION))
     {
         None => problems.push(format!("no step uses `{REQUIRED_CHECKS_ACTION}`")),
+        Some(step)
+            if step.condition.is_some() && !condition_is_always(step.condition.as_deref()) =>
+        {
+            problems.push(format!(
+                "the `{REQUIRED_CHECKS_ACTION}` step can be skipped"
+            ))
+        }
         Some(step) if !passes_full_needs_context(step) => problems.push(format!(
             "the `{REQUIRED_CHECKS_ACTION}` step must set `needs-context: ${{{{ toJSON(needs) }}}}`"
         )),

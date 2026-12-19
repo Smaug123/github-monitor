@@ -89,6 +89,8 @@ Set `require_merge_queue = true` on a repository to require a merge queue on its
 
 Queue CI checks follow the active rulesets even when RS014 is omitted. Add `merge_group:` alongside `pull_request:` in CI, or use a separate workflow with the same enforcing job. Regenerate snapshots captured before merge-group support, as the old parser dropped this event.
 
+On queued branches, `--fix` only plans to require the Actions aggregator (RS012) if WF004 verifies it on both events, even when WF004 is disabled in the report. The gate action must be unconditional or use `always()`.
+
 The config also accepts an optional `disabled_rules` field listing rule IDs to skip for that repo:
 
 ```toml
