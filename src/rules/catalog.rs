@@ -114,6 +114,11 @@ pub fn default_rules() -> Vec<Rule> {
             RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust),
         ),
         Rule::new(
+            "NX004",
+            "PR and merge-group Nix builds use read-only Cachix",
+            RuleKind::Workflow(WorkflowCheck::ReadOnlyCachixForReviewBuilds),
+        ),
+        Rule::new(
             "ST001",
             "Auto-merge is enabled",
             RuleKind::Setting(SettingCheck::RepoSettingMatch {

@@ -25,10 +25,12 @@ pub enum WorkflowCheck {
     WorkflowUsesAction { action: String },
     WorkflowHasRequiredChecksComplete,
     NoMagicNixCacheInRust,
+    ReadOnlyCachixForReviewBuilds,
 }
 
 pub(super) fn evaluate(rule: &WorkflowCheck, facts: &RepoFacts) -> RuleResult {
     match rule {
+        WorkflowCheck::ReadOnlyCachixForReviewBuilds => nix_cache::read_only_cachix(facts),
         WorkflowCheck::NoMagicNixCacheInRust => nix_cache::no_magic_nix_cache_in_rust(facts),
         WorkflowCheck::WorkflowExistsForDefaultBranch => {
             if default_branch_has_merge_queue(facts) {
