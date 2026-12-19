@@ -1792,16 +1792,11 @@ fn plan_ensure_required_status_check(
             ),
         };
     }
-    if active_branch_rulesets_for_default_branch(facts).any(|ruleset| {
-        ruleset
-            .rules
-            .iter()
-            .any(|rule| rule.kind() == RulesetRuleType::MergeQueue)
-    }) {
+    if crate::rules::default_branch_has_merge_queue(facts) {
         return FixPlan::Rejected {
             reason: format!(
-                "a merge queue applies to the default branch, and the facts cannot show that \
-                 `{context}` is reported for merge-queue runs; require it manually"
+                "a merge queue applies to the default branch, and automatic fixes for \
+                 `{context}` on merge-queue runs are disabled; require it manually"
             ),
         };
     }
@@ -2290,6 +2285,7 @@ mod tests {
                 triggers: Triggers {
                     push: None,
                     pull_request: None,
+                    merge_group: None,
                     pull_request_target: None,
                     workflow_run: None,
                     workflow_dispatch: Some(WorkflowDispatch::default()),
@@ -2324,6 +2320,7 @@ mod tests {
                 triggers: Triggers {
                     push: None,
                     pull_request: None,
+                    merge_group: None,
                     pull_request_target: None,
                     workflow_run: None,
                     workflow_dispatch: Some(WorkflowDispatch::default()),
@@ -4176,7 +4173,7 @@ mod tests {
     #[test]
     fn rs012_fix_rejected_when_a_merge_queue_is_enabled() {
         // A merge queue needs the check reported for `merge_group` runs too,
-        // which the facts do not model; refuse rather than guess.
+        // which this workflow does not trigger.
         let mut facts = base_facts();
         facts.workflows = vec![workflow_from_raw(
             ".github/workflows/ci.yml",

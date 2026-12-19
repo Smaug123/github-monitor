@@ -151,6 +151,14 @@ pub(crate) fn active_branch_rulesets_for_default_branch<'a>(
     })
 }
 
+pub(crate) fn default_branch_has_merge_queue(facts: &RepoFacts) -> bool {
+    active_branch_rulesets_for_default_branch(facts).any(|set| {
+        set.rules
+            .iter()
+            .any(|rule| rule.kind() == RulesetRuleType::MergeQueue)
+    })
+}
+
 fn has_active_branch_ruleset_for_default_branch(facts: &RepoFacts) -> bool {
     active_branch_rulesets_for_default_branch(facts)
         .next()

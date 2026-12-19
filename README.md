@@ -87,6 +87,8 @@ visibility = "private"
 
 Set `require_merge_queue = true` on a repository to require a merge queue on its default branch (RS014). Omitting it leaves the choice open. This check is read-only, even under `--fix`.
 
+Queue CI checks follow the active rulesets even when RS014 is omitted. Add `merge_group:` alongside `pull_request:` in CI, or use a separate workflow with the same enforcing job. Regenerate snapshots captured before merge-group support, as the old parser dropped this event.
+
 The config also accepts an optional `disabled_rules` field listing rule IDs to skip for that repo:
 
 ```toml
@@ -255,10 +257,10 @@ The default rule set is currently fixed in code.
 | `RS006` | Active branch rulesets prevent force pushes |
 | `RS007` | The repo uses rulesets instead of legacy branch protection |
 | `RS014` | An active ruleset requires a merge queue on the default branch (opt-in) |
-| `WF001` | At least one workflow runs on pushes to the default branch |
+| `WF001` | A workflow runs on default-branch pushes, or, when a queue is active, reports `all-required-checks-complete` on merge groups targeting that branch |
 | `WF002` | GitHub Actions and reusable workflow references are pinned to 40-character commit SHAs, and `docker://` actions to sha256 digests |
 | `WF003` | `pull_request_target` workflows do not use `actions/checkout` |
-| `WF004` | An `all-required-checks-complete` aggregator job reports on every pull request into the default branch, runs `if: always()`, directly needs every other job except those that depend on the aggregator (directly or transitively), and passes `needs-context: ${{ toJSON(needs) }}` to `check-required-lite` |
+| `WF004` | An `all-required-checks-complete` aggregator job reports on every pull request into the default branch and every required merge group, runs `if: always()`, directly needs every other job except those that depend on the aggregator (directly or transitively), and passes `needs-context: ${{ toJSON(needs) }}` to `check-required-lite` |
 | `WF005` | No workflow uses the `workflow_run` trigger |
 | `WF006` | PR-triggered workflows do not access secrets (`secrets.*`, `toJSON(secrets)`, `secrets: inherit`) |
 | `NX001` | `flake.nix` exists |

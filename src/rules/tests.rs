@@ -339,6 +339,7 @@ fn workflow_strategy() -> impl Strategy<Value = Workflow> {
         proptest::option::of(trigger_filter_strategy()),
         proptest::option::of(trigger_filter_strategy()),
         proptest::option::of(trigger_filter_strategy()),
+        proptest::option::of(trigger_filter_strategy()),
         any::<bool>(),
         any::<bool>(),
         proptest::collection::btree_map(
@@ -352,6 +353,7 @@ fn workflow_strategy() -> impl Strategy<Value = Workflow> {
                 name,
                 push,
                 pull_request,
+                merge_group,
                 pull_request_target,
                 workflow_run,
                 workflow_dispatch,
@@ -361,6 +363,7 @@ fn workflow_strategy() -> impl Strategy<Value = Workflow> {
                 triggers: Triggers {
                     push,
                     pull_request,
+                    merge_group,
                     pull_request_target,
                     workflow_run: workflow_run.then_some(WorkflowRun::default()),
                     workflow_dispatch: workflow_dispatch.then_some(WorkflowDispatch::default()),
@@ -671,6 +674,7 @@ fn workflow_with_single_job_kind(job_name: &str, kind: JobKind) -> WorkflowFile 
                     types: Vec::new(),
                 }),
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -1402,6 +1406,7 @@ fn workflow_exists_for_default_branch_respects_single_star_slash_boundaries() {
                     types: Vec::new(),
                 }),
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -1439,6 +1444,7 @@ fn workflow_exists_for_default_branch_supports_double_star_and_negation_order() 
                     types: Vec::new(),
                 }),
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -1475,6 +1481,7 @@ fn workflow_exists_for_default_branch_respects_branches_ignore() {
                     types: Vec::new(),
                 }),
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -1537,6 +1544,7 @@ fn workflow_exists_for_default_branch_ignores_tags_only_push_workflows() {
                     types: Vec::new(),
                 }),
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -1815,6 +1823,7 @@ fn no_workflow_run_trigger_fails_when_present() {
             triggers: Triggers {
                 push: None,
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: Some(WorkflowRun::default()),
                 workflow_dispatch: None,
@@ -1854,6 +1863,7 @@ fn no_workflow_run_trigger_fails_irrespective_of_jobs_or_checkout() {
                     types: Vec::new(),
                 }),
                 pull_request: None,
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: Some(WorkflowRun::default()),
                 workflow_dispatch: None,
@@ -2176,6 +2186,7 @@ fn wf006_skips_when_raw_yaml_unavailable_on_pr_workflow() {
             triggers: Triggers {
                 push: None,
                 pull_request: Some(TriggerFilter::default()),
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -2210,6 +2221,7 @@ fn wf006_fail_dominates_skip() {
                 triggers: Triggers {
                     push: None,
                     pull_request: Some(TriggerFilter::default()),
+                    merge_group: None,
                     pull_request_target: None,
                     workflow_run: None,
                     workflow_dispatch: None,
@@ -2772,6 +2784,7 @@ fn required_checks_workflow(condition: Option<&str>, steps: Vec<Step>) -> Workfl
             triggers: Triggers {
                 push: Some(main_only.clone()),
                 pull_request: Some(main_only),
+                merge_group: None,
                 pull_request_target: None,
                 workflow_run: None,
                 workflow_dispatch: None,
@@ -3678,5 +3691,81 @@ proptest! {
             prop_assert!(reason.contains("lint"));
             prop_assert!(!reason.contains("release-"));
         }
+    }
+}
+
+fn gate_for_event(trigger: &str) -> WorkflowFile {
+    let raw = include_str!("../../.github/workflows/ci.yml");
+    let jobs = raw.split_once("\njobs:").unwrap().1;
+    workflow_from_raw("gate.yml", &format!("on: {trigger}\njobs:{jobs}"))
+}
+
+fn queued_facts() -> RepoFacts {
+    let mut facts = base_facts();
+    facts
+        .rulesets
+        .push(active_branch_ruleset(vec![RulesetRule::parameterless(
+            RulesetRuleType::MergeQueue,
+        )]));
+    facts
+}
+
+#[test]
+fn queued_ci_does_not_need_a_duplicate_push_build() {
+    for trigger in [
+        "[pull_request, merge_group]",
+        "\n  pull_request:\n  merge_group:",
+        "{ pull_request: {}, merge_group: { types: [checks_requested], branches: [main] } }",
+    ] {
+        let mut facts = queued_facts();
+        facts.workflows = vec![gate_for_event(trigger)];
+        for check in [
+            WorkflowCheck::WorkflowExistsForDefaultBranch,
+            WorkflowCheck::WorkflowHasRequiredChecksComplete,
+        ] {
+            assert_eq!(
+                evaluate(&RuleKind::Workflow(check), &facts),
+                RuleResult::Pass,
+                "{trigger}"
+            );
+        }
+        facts.rulesets[0].enforcement = RulesetEnforcement::Disabled;
+        assert!(matches!(
+            evaluate(
+                &RuleKind::Workflow(WorkflowCheck::WorkflowExistsForDefaultBranch),
+                &facts
+            ),
+            RuleResult::Fail { .. }
+        ));
+    }
+}
+
+proptest! {
+    #[test]
+    fn queued_gate_needs_both_events(
+        pr in any::<bool>(),
+        (trigger, eligible) in prop::sample::select(vec![
+            ("merge_group", true),
+            ("{merge_group: {branches-ignore: [dev]}}", true),
+            ("{merge_group: {branches: [dev]}}", false),
+            ("{merge_group: {branches-ignore: [main]}}", false),
+            ("{merge_group: {types: [destroyed]}}", false),
+            ("push", false),
+        ]),
+        correct_name in any::<bool>(),
+        enforces in any::<bool>(),
+    ) {
+        let mut facts = queued_facts();
+        let mut file = gate_for_event(trigger);
+        let gate = file.workflow.jobs.get_mut("all-required-checks-complete").unwrap();
+        if !correct_name { gate.name = Some("other".to_owned()); }
+        if !enforces { gate.condition = Some("success()".to_owned()); }
+        facts.workflows.push(file);
+        if pr { facts.workflows.push(gate_for_event("pull_request")); }
+        // A separate measurements workflow must not mask missing queue CI.
+        facts.workflows.push(workflow_from_raw("stats.yml", "on: push\njobs: {}"));
+        let passes = |check| evaluate(&RuleKind::Workflow(check), &facts) == RuleResult::Pass;
+        prop_assert_eq!(passes(WorkflowCheck::WorkflowExistsForDefaultBranch), eligible && correct_name);
+        prop_assert_eq!(passes(WorkflowCheck::WorkflowHasRequiredChecksComplete), pr && eligible && correct_name && enforces);
     }
 }

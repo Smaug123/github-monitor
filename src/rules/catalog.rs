@@ -70,7 +70,7 @@ pub fn default_rules() -> Vec<Rule> {
         ),
         Rule::new(
             "WF001",
-            "A workflow runs on pushes to the default branch",
+            "Workflows cover default-branch pushes or the required merge queue",
             RuleKind::Workflow(WorkflowCheck::WorkflowExistsForDefaultBranch),
         ),
         Rule::new(
