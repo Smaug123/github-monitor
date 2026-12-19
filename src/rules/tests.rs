@@ -512,6 +512,7 @@ fn rule_kind_strategy() -> impl Strategy<Value = RuleKind> {
         path_fragment().prop_map(|path| RuleKind::File(FileCheck::FileExists { path })),
         Just(RuleKind::File(FileCheck::NixFlakeExists)),
         Just(RuleKind::File(FileCheck::NixFlakeHasCheck)),
+        Just(RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust)),
         (repo_setting_strategy(), setting_value_strategy()).prop_map(|(setting, expected)| {
             RuleKind::Setting(SettingCheck::RepoSettingMatch { setting, expected })
         }),
@@ -2255,6 +2256,7 @@ fn good_snapshot_matches_expected_default_rule_results() {
         ("FL003".to_owned(), "pass"),
         ("NX001".to_owned(), "pass"),
         ("NX002".to_owned(), "skip"),
+        ("NX003".to_owned(), "skip"),
         ("RS001".to_owned(), "pass"),
         ("RS004".to_owned(), "pass"),
         ("RS005".to_owned(), "pass"),
@@ -2302,6 +2304,7 @@ fn bad_snapshot_matches_expected_default_rule_results() {
         ("FL003".to_owned(), "fail"),
         ("NX001".to_owned(), "fail"),
         ("NX002".to_owned(), "fail"),
+        ("NX003".to_owned(), "skip"),
         ("RS001".to_owned(), "fail"),
         ("RS004".to_owned(), "fail"),
         ("RS005".to_owned(), "fail"),
@@ -3866,4 +3869,67 @@ fn wf004_does_not_require_a_push_only_job() {
         ),
         RuleResult::Pass
     );
+}
+
+fn cache_rule(id: &str, facts: &RepoFacts) -> RuleResult {
+    default_rules()
+        .into_iter()
+        .find(|rule| rule.id.as_str() == id)
+        .expect("cache rule in default catalog")
+        .evaluate(facts)
+        .result
+}
+
+#[test]
+fn nx003_reports_every_job_using_magic_nix_cache() {
+    let mut facts = base_facts();
+    facts.files_present.insert("Cargo.toml".to_owned());
+    facts.workflows = vec![workflow_from_raw(
+        ".github/workflows/publish.yml",
+        "on: push
+jobs:
+  publish:
+    steps:
+      - uses: cachix/cachix-action@v17
+      - uses: DeterminateSystems/magic-nix-cache-action@908b263ff629f4cc17666315b7fd3ec127c6244d
+  test:
+    steps:
+      - uses: determinatesystems/MAGIC-NIX-CACHE-ACTION@main
+",
+    )];
+    let RuleResult::Fail { reason } = cache_rule("NX003", &facts) else {
+        panic!("expected both jobs to fail");
+    };
+    assert!(reason.contains(".github/workflows/publish.yml"));
+    assert!(
+        reason.contains("job `publish`") && reason.contains("job `test`"),
+        "{reason}"
+    );
+}
+
+proptest! {
+    #[test]
+    fn nx003_is_specific_to_rust_and_the_magic_cache_action(
+        rust in any::<bool>(),
+        (action, forbidden) in prop::sample::select(vec![
+            ("DeterminateSystems/magic-nix-cache-action", true),
+            ("determinateSystems/magic-nix-cache-action", true),
+            ("DeterminateSystems/nix-installer-action", false),
+            ("DeterminateSystems/magic-nix-cache-action-fork", false),
+            ("other/magic-nix-cache-action", false),
+            ("Swatinem/rust-cache", false),
+        ]),
+        revision in identifier(),
+    ) {
+        let mut facts = base_facts();
+        facts.files_present.insert("tools/Cargo.toml".into());
+        if rust { facts.files_present.insert("Cargo.toml".into()); }
+        let yaml = format!(
+            "on: push\njobs:\n  build:\n    steps:\n      - run: echo DeterminateSystems/magic-nix-cache-action@v1\n      - uses: {action}@{revision}\n"
+        );
+        facts.workflows = vec![workflow_from_raw("ci.yml", &yaml)];
+        let result = cache_rule("NX003", &facts);
+        let expected = if !rust { "skip" } else if forbidden { "fail" } else { "pass" };
+        prop_assert_eq!(result_tag(&result), expected);
+    }
 }

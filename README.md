@@ -269,6 +269,7 @@ The default rule set is currently fixed in code.
 | `WF006` | PR and merge-group jobs do not access custom secrets, dump the secrets context or inherit secrets |
 | `NX001` | `flake.nix` exists |
 | `NX002` | The flake has observable check coverage |
+| `NX003` | Repositories with a root `Cargo.toml` do not use `DeterminateSystems/magic-nix-cache-action` in any job. Other repositories skip this rule. |
 | `FL001` | `.envrc` exists |
 | `FL002` | `AGENTS.md` exists |
 | `FL003` | `CLAUDE.md` exists |

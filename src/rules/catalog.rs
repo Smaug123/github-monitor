@@ -109,6 +109,11 @@ pub fn default_rules() -> Vec<Rule> {
             RuleKind::File(FileCheck::NixFlakeHasCheck),
         ),
         Rule::new(
+            "NX003",
+            "Rust repositories do not use Magic Nix Cache",
+            RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust),
+        ),
+        Rule::new(
             "ST001",
             "Auto-merge is enabled",
             RuleKind::Setting(SettingCheck::RepoSettingMatch {

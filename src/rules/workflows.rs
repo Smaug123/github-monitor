@@ -1,3 +1,5 @@
+mod nix_cache;
+
 use std::collections::BTreeSet;
 
 use crate::facts::{RepoFacts, WorkflowFile};
@@ -22,10 +24,12 @@ pub enum WorkflowCheck {
     NoPullRequestSecretReferences,
     WorkflowUsesAction { action: String },
     WorkflowHasRequiredChecksComplete,
+    NoMagicNixCacheInRust,
 }
 
 pub(super) fn evaluate(rule: &WorkflowCheck, facts: &RepoFacts) -> RuleResult {
     match rule {
+        WorkflowCheck::NoMagicNixCacheInRust => nix_cache::no_magic_nix_cache_in_rust(facts),
         WorkflowCheck::WorkflowExistsForDefaultBranch => {
             if default_branch_has_merge_queue(facts) {
                 return if reports_check(facts, CheckEvent::MergeGroup, REQUIRED_CHECKS_JOB_NAME) {
