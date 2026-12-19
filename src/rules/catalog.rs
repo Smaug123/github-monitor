@@ -95,7 +95,7 @@ pub fn default_rules() -> Vec<Rule> {
         ),
         Rule::new(
             "WF006",
-            "No `secrets` references in PR-triggered workflows",
+            "No repository secrets in PR or merge-group jobs",
             RuleKind::Workflow(WorkflowCheck::NoPullRequestSecretReferences),
         ),
         Rule::new(

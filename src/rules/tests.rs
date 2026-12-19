@@ -3786,3 +3786,84 @@ fn wf004_rejects_a_gate_action_that_can_be_skipped() {
         RuleResult::Fail { .. }
     ));
 }
+
+fn secret_check(trigger: &str, guard: &str, expr: &str) -> RuleResult {
+    let mut facts = base_facts();
+    let raw = format!(
+        "on: {trigger}\njobs:\n  release:\n    if: {guard}\n    runs-on: ubuntu-latest\n    steps:\n      - run: publish\n        env:\n          VALUE: ${{{{ {expr} }}}}\n"
+    );
+    facts.workflows = vec![workflow_from_raw("ci.yml", &raw)];
+    evaluate(
+        &RuleKind::Workflow(WorkflowCheck::NoPullRequestSecretReferences),
+        &facts,
+    )
+}
+
+#[test]
+fn wf006_checks_merge_groups_and_exempts_only_the_job_token() {
+    for event in ["pull_request", "merge_group", "[pull_request, merge_group]"] {
+        assert_eq!(
+            secret_check(event, "always()", "secrets.GITHUB_TOKEN"),
+            RuleResult::Pass
+        );
+        for expr in [
+            "secrets.GITHUB_TOKEN_EXTRA",
+            "secrets.GITHUB_TOKEN || secrets.OTHER",
+            "secrets[inputs.key]",
+            "toJSON(secrets)",
+        ] {
+            assert!(
+                matches!(
+                    secret_check(event, "always()", expr),
+                    RuleResult::Fail { .. }
+                ),
+                "{event}: {expr}"
+            );
+        }
+    }
+    assert!(matches!(
+        secret_check("pull_request_target", "always()", "secrets.GITHUB_TOKEN"),
+        RuleResult::Fail { .. }
+    ));
+}
+
+proptest! {
+    #[test]
+    fn wf006_excludes_only_proven_release_jobs(
+        (trigger, may_use_main) in prop::sample::select(vec![
+            ("[pull_request, merge_group, push]", false),
+            ("merge_group", false),
+            ("pull_request_target", true),
+            ("{pull_request: {types: [closed]}}", true),
+        ]),
+        (guard, reachable) in prop::sample::select(vec![
+            ("github.event_name == 'push' && github.ref == 'refs/heads/main'", Some(false)),
+            ("${{ !github.event.repository.fork && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}", Some(false)),
+            ("${{ !github.event.repository.fork && github.ref == 'refs/heads/main' }}", None),
+            ("github.event_name == 'push' || always()", Some(true)),
+            ("github.event_name == 'merge_group'", Some(true)),
+            ("always()", Some(true)),
+        ]),
+    ) {
+        let result = secret_check(trigger, guard, "secrets.NUGET_USER");
+        prop_assert_eq!(result == RuleResult::Pass, !reachable.unwrap_or(may_use_main));
+    }
+}
+
+#[test]
+fn wf004_does_not_require_a_push_only_job() {
+    let mut file = gate_for_event("[push, pull_request, merge_group]");
+    let mut cache = file.workflow.jobs["build-and-test"].clone();
+    cache.condition =
+        Some("${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}".into());
+    file.workflow.jobs.insert("save-cache".into(), cache);
+    let mut facts = queued_facts();
+    facts.workflows.push(file);
+    assert_eq!(
+        evaluate(
+            &RuleKind::Workflow(WorkflowCheck::WorkflowHasRequiredChecksComplete),
+            &facts
+        ),
+        RuleResult::Pass
+    );
+}
