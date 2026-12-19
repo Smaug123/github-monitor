@@ -82,6 +82,8 @@ pub struct RepoFacts {
     pub legacy_branch_protection: Gathered<BranchProtection>,
     pub default_branch: BranchName,
     pub workflows: Vec<WorkflowFile>,
+    /// Root flake source for static checks. None for absent flakes and old snapshots.
+    pub flake_nix: Option<String>,
     pub files_present: BTreeSet<String>,
 }
 
@@ -118,6 +120,11 @@ pub fn gather_repo_facts(
         .filter(|entry| entry.kind != GitTreeEntryType::Tree)
         .map(|entry| entry.path.clone())
         .collect::<BTreeSet<_>>();
+    let flake_nix = if files_present.contains("flake.nix") {
+        Some(fetch_text(client, &repo, "flake.nix")?)
+    } else {
+        None
+    };
     let workflows = fetch_workflows(client, &repo, &tree.tree)?;
 
     Ok(RepoFacts {
@@ -127,6 +134,7 @@ pub fn gather_repo_facts(
         legacy_branch_protection,
         default_branch,
         workflows,
+        flake_nix,
         files_present,
     })
 }
@@ -193,6 +201,15 @@ fn fetch_rulesets(client: &mut GitHubClient, repo: &RepoRef) -> Result<Vec<Rules
     Ok(rulesets)
 }
 
+fn fetch_text(client: &mut GitHubClient, repo: &RepoRef, path: &str) -> Result<String, FactsError> {
+    let repo_path = NonRootRepoPath::new(path).map_err(|source| FactsError::InvalidPath {
+        path: path.to_owned(),
+        source,
+    })?;
+    let file = client.get_file_contents(repo, &repo_path)?;
+    decode_repository_text_file(&file.path, &file.encoding, &file.content)
+}
+
 fn fetch_workflows(
     client: &mut GitHubClient,
     repo: &RepoRef,
@@ -208,18 +225,13 @@ fn fetch_workflows(
     let mut workflows = Vec::with_capacity(workflow_paths.len());
 
     for path in workflow_paths {
-        let repo_path = NonRootRepoPath::new(&path).map_err(|source| FactsError::InvalidPath {
+        let yaml = fetch_text(client, repo, &path)?;
+        let workflow = serde_yml::from_str(&yaml).map_err(|source| FactsError::WorkflowParse {
             path: path.clone(),
             source,
         })?;
-        let file = client.get_file_contents(repo, &repo_path)?;
-        let yaml = decode_repository_text_file(&file.path, &file.encoding, &file.content)?;
-        let workflow = serde_yml::from_str(&yaml).map_err(|source| FactsError::WorkflowParse {
-            path: file.path.clone(),
-            source,
-        })?;
         workflows.push(WorkflowFile {
-            path: file.path,
+            path,
             workflow,
             raw_yaml: Some(yaml),
         });
@@ -888,6 +900,7 @@ mod tests {
             ],
             identifier(),
             proptest::collection::vec(workflow_file_strategy(), 0..3),
+            proptest::option::of(any::<String>()),
             proptest::collection::btree_set("[./A-Za-z0-9_-]{1,40}", 0..10),
         )
             .prop_map(
@@ -899,6 +912,7 @@ mod tests {
                     legacy_branch_protection,
                     branch,
                     workflows,
+                    flake_nix,
                     files_present,
                 )| RepoFacts {
                     repo: RepoRef::new(owner, name),
@@ -907,6 +921,7 @@ mod tests {
                     legacy_branch_protection,
                     default_branch: BranchName::new(branch),
                     workflows,
+                    flake_nix,
                     files_present,
                 },
             )
@@ -1023,6 +1038,7 @@ mod tests {
                     jobs,
                 },
             }],
+            flake_nix: Some("{ }".to_owned()),
             files_present: BTreeSet::from([
                 ".github/workflows/ci.yml".to_owned(),
                 "flake.nix".to_owned(),

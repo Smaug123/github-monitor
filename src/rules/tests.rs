@@ -415,6 +415,7 @@ fn repo_facts_strategy() -> impl Strategy<Value = RepoFacts> {
         ],
         identifier(),
         proptest::collection::vec(workflow_file_strategy(), 0..4),
+        proptest::option::of(any::<String>()),
         proptest::collection::btree_set(path_fragment(), 0..8),
     )
         .prop_map(
@@ -425,6 +426,7 @@ fn repo_facts_strategy() -> impl Strategy<Value = RepoFacts> {
                 legacy_branch_protection,
                 default_branch,
                 workflows,
+                flake_nix,
                 files_present,
             )| RepoFacts {
                 repo,
@@ -433,6 +435,7 @@ fn repo_facts_strategy() -> impl Strategy<Value = RepoFacts> {
                 legacy_branch_protection,
                 default_branch: BranchName::new(default_branch),
                 workflows,
+                flake_nix,
                 files_present,
             },
         )
@@ -512,6 +515,7 @@ fn rule_kind_strategy() -> impl Strategy<Value = RuleKind> {
         path_fragment().prop_map(|path| RuleKind::File(FileCheck::FileExists { path })),
         Just(RuleKind::File(FileCheck::NixFlakeExists)),
         Just(RuleKind::File(FileCheck::NixFlakeHasCheck)),
+        Just(RuleKind::File(FileCheck::DotnetSdk11)),
         Just(RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust)),
         Just(RuleKind::Workflow(
             WorkflowCheck::ReadOnlyCachixForReviewBuilds
@@ -620,6 +624,7 @@ fn base_facts() -> RepoFacts {
         legacy_branch_protection: Gathered::Absent,
         default_branch: BranchName::new("main"),
         workflows: Vec::new(),
+        flake_nix: None,
         files_present: BTreeSet::new(),
     }
 }
@@ -902,6 +907,7 @@ proptest! {
             legacy_branch_protection: Gathered::Absent,
             default_branch: BranchName::new(default_branch),
             workflows,
+            flake_nix: None,
             files_present,
         };
 
@@ -2256,11 +2262,11 @@ fn good_snapshot_matches_expected_default_rule_results() {
     let expected = BTreeMap::from([
         ("FL001".to_owned(), "pass"),
         ("FL002".to_owned(), "pass"),
-        ("FL003".to_owned(), "pass"),
         ("NX001".to_owned(), "pass"),
         ("NX002".to_owned(), "skip"),
         ("NX003".to_owned(), "skip"),
         ("NX004".to_owned(), "skip"),
+        ("NX005".to_owned(), "pass"),
         ("RS001".to_owned(), "pass"),
         ("RS004".to_owned(), "pass"),
         ("RS005".to_owned(), "pass"),
@@ -2305,11 +2311,11 @@ fn bad_snapshot_matches_expected_default_rule_results() {
     let expected = BTreeMap::from([
         ("FL001".to_owned(), "fail"),
         ("FL002".to_owned(), "fail"),
-        ("FL003".to_owned(), "fail"),
         ("NX001".to_owned(), "fail"),
         ("NX002".to_owned(), "fail"),
         ("NX003".to_owned(), "skip"),
         ("NX004".to_owned(), "skip"),
+        ("NX005".to_owned(), "skip"),
         ("RS001".to_owned(), "fail"),
         ("RS004".to_owned(), "fail"),
         ("RS005".to_owned(), "fail"),
@@ -3911,11 +3917,11 @@ fn wf004_does_not_require_a_push_only_job() {
     );
 }
 
-fn cache_rule(id: &str, facts: &RepoFacts) -> RuleResult {
+fn default_result(id: &str, facts: &RepoFacts) -> RuleResult {
     default_rules()
         .into_iter()
         .find(|rule| rule.id.as_str() == id)
-        .expect("cache rule in default catalog")
+        .expect("rule in default catalog")
         .evaluate(facts)
         .result
 }
@@ -3937,7 +3943,7 @@ jobs:
       - uses: determinatesystems/MAGIC-NIX-CACHE-ACTION@main
 ",
     )];
-    let RuleResult::Fail { reason } = cache_rule("NX003", &facts) else {
+    let RuleResult::Fail { reason } = default_result("NX003", &facts) else {
         panic!("expected both jobs to fail");
     };
     assert!(reason.contains(".github/workflows/publish.yml"));
@@ -3968,7 +3974,7 @@ proptest! {
             "on: push\njobs:\n  build:\n    steps:\n      - run: echo DeterminateSystems/magic-nix-cache-action@v1\n      - uses: {action}@{revision}\n"
         );
         facts.workflows = vec![workflow_from_raw("ci.yml", &yaml)];
-        let result = cache_rule("NX003", &facts);
+        let result = default_result("NX003", &facts);
         let expected = if !rust { "skip" } else if forbidden { "fail" } else { "pass" };
         prop_assert_eq!(result_tag(&result), expected);
     }
@@ -4004,7 +4010,7 @@ fn nx004_requires_a_reader_in_each_job_even_outside_rust() {
 "
         ),
     ));
-    let RuleResult::Fail { reason } = cache_rule("NX004", &facts) else {
+    let RuleResult::Fail { reason } = default_result("NX004", &facts) else {
         panic!("expected the uncached PR job to fail");
     };
     assert!(
@@ -4024,7 +4030,7 @@ fn nx004_accepts_the_public_cache_before_multiple_builds() {
         "      - run: nix build --print-build-logs .#vm\n      - run: nix build .#server\n";
     for trigger in ["pull_request", "merge_group", "pull_request_target"] {
         facts.workflows = vec![review_build(trigger, &format!("{PUBLIC_CACHIX}{builds}"))];
-        assert_eq!(cache_rule("NX004", &facts), RuleResult::Pass);
+        assert_eq!(default_result("NX004", &facts), RuleResult::Pass);
     }
 }
 
@@ -4038,7 +4044,7 @@ fn nx004_skips_workflows_without_review_builds() {
             "      - run: |\n          # nix build\n          echo nix build\n          nix develop -c cargo build\n          nix buildable\n      - if: github.event_name == 'push'\n        run: nix build\n",
         ),
     ];
-    assert_eq!(result_tag(&cache_rule("NX004", &facts)), "skip");
+    assert_eq!(result_tag(&default_result("NX004", &facts)), "skip");
 }
 
 proptest! {
@@ -4063,7 +4069,7 @@ proptest! {
         let steps = if before { cache + &run } else { run + &cache };
         let mut facts = base_facts();
         facts.workflows.push(review_build(trigger, &steps));
-        let result = cache_rule("NX004", &facts);
+        let result = default_result("NX004", &facts);
         let expected = if before && reader { "pass" } else { "fail" };
         prop_assert_eq!(result_tag(&result), expected, "{:?}", result);
     }
@@ -4082,7 +4088,7 @@ fn nx004_does_not_trust_a_conditional_reader_or_a_second_writer() {
             "[push, pull_request]",
             &format!("{setup}      - run: nix build\n"),
         )];
-        let RuleResult::Fail { reason } = cache_rule("NX004", &facts) else {
+        let RuleResult::Fail { reason } = default_result("NX004", &facts) else {
             panic!("expected failure for an unsafe or missing cache reader");
         };
         assert!(!reason.contains("secret-value"));
@@ -4099,7 +4105,7 @@ fn nx004_rejects_an_explicit_push_in_a_review_build() {
         ),
     )];
     assert!(matches!(
-        cache_rule("NX004", &facts),
+        default_result("NX004", &facts),
         RuleResult::Fail { .. }
     ));
 }
@@ -4116,7 +4122,7 @@ fn nx004_reports_both_credentials_and_missing_skip_push() {
       - run: nix build
 ",
     )];
-    let RuleResult::Fail { reason } = cache_rule("NX004", &facts) else {
+    let RuleResult::Fail { reason } = default_result("NX004", &facts) else {
         panic!("expected the authenticated cache to fail");
     };
     assert!(
@@ -4124,4 +4130,67 @@ fn nx004_reports_both_credentials_and_missing_skip_push() {
         "{reason}"
     );
     assert!(!reason.contains("hidden"));
+}
+
+fn sdk_result(source: Option<&str>) -> RuleResult {
+    let mut facts = base_facts();
+    facts.files_present.insert("flake.nix".to_owned());
+    facts.flake_nix = source.map(str::to_owned);
+    default_result("NX005", &facts)
+}
+
+#[test]
+fn agents_is_the_only_required_agent_document() {
+    let mut facts = good_fixture();
+    facts.files_present.remove("CLAUDE.md");
+    let results = evaluate_rules(&default_rules(), &facts);
+    assert!(!results.iter().any(|r| r.id.as_str() == "FL003"));
+    assert!(
+        results
+            .iter()
+            .any(|r| r.id.as_str() == "FL002" && r.result == RuleResult::Pass)
+    );
+}
+
+#[test]
+fn nx005_requires_evidence_from_the_flake() {
+    for source in [None, Some("{ invalid = ; }")] {
+        assert!(matches!(sdk_result(source), RuleResult::Error { .. }));
+    }
+    for source in ["{ x = pkgs.rustc; }", "{ x = pkgs.other.sdk_11_0; }"] {
+        assert!(matches!(sdk_result(Some(source)), RuleResult::Skip { .. }));
+    }
+    for source in [
+        "pkgs.dotnetCorePackages.combinePackages [ pkgs.dotnet-sdk_9 pkgs.dotnetCorePackages.sdk_11_0_1xx ]",
+        "with pkgs; [ dotnet-sdk_11 ]",
+        "let inherit (pkgs.dotnetCorePackages) sdk_11_0; in sdk_11_0",
+        "pkgs.dotnetCorePackages /* sdk */ . sdk_11_0",
+    ] {
+        assert_eq!(sdk_result(Some(source)), RuleResult::Pass, "{source}");
+    }
+    for source in [
+        "pkgs.dotnetCorePackages.runtime_11_0",
+        "pkgs.dotnet-sdk",
+        "pkgs.buildDotnetModule {}",
+        "pkgs.dotnet-sdk_10 # pkgs.dotnet-sdk_11",
+        "let hint = \"pkgs.dotnetCorePackages.sdk_11_0\"; in pkgs.dotnet-sdk_8",
+        "{ dotnet-sdk_11 = pkgs.dotnet-sdk_9; }",
+        "if pkgs ? dotnet-sdk_11 then pkgs.dotnet-sdk_9 else null",
+    ] {
+        assert!(
+            matches!(sdk_result(Some(source)), RuleResult::Fail { .. }),
+            "{source}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn nx005_matches_an_exact_major_version(major in 1u16..=999) {
+        for attr in [format!("dotnet-sdk_{major}"), format!("dotnetCorePackages.sdk_{major}_0")] {
+            let source = format!("pkgs.{attr}");
+            let result = sdk_result(Some(&source));
+            prop_assert_eq!(result_tag(&result), if major == 11 { "pass" } else { "fail" });
+        }
+    }
 }

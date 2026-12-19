@@ -12,6 +12,7 @@ ureq = { version = "3", features = ["json"] }
 base64 = "0.22"
 regex = "1"
 jsonwebtoken = { version = "10.4.0", default-features = false, features = ["use_pem", "rust_crypto"] }
+rnix = "0.15.1"
 
 [dev-dependencies]
 proptest = "1"
