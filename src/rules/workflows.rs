@@ -1,3 +1,5 @@
+mod nix_cache;
+
 use std::collections::BTreeSet;
 
 use crate::facts::{RepoFacts, WorkflowFile};
@@ -22,10 +24,14 @@ pub enum WorkflowCheck {
     NoPullRequestSecretReferences,
     WorkflowUsesAction { action: String },
     WorkflowHasRequiredChecksComplete,
+    NoMagicNixCacheInRust,
+    ReadOnlyCachixForReviewBuilds,
 }
 
 pub(super) fn evaluate(rule: &WorkflowCheck, facts: &RepoFacts) -> RuleResult {
     match rule {
+        WorkflowCheck::ReadOnlyCachixForReviewBuilds => nix_cache::read_only_cachix(facts),
+        WorkflowCheck::NoMagicNixCacheInRust => nix_cache::no_magic_nix_cache_in_rust(facts),
         WorkflowCheck::WorkflowExistsForDefaultBranch => {
             if default_branch_has_merge_queue(facts) {
                 return if reports_check(facts, CheckEvent::MergeGroup, REQUIRED_CHECKS_JOB_NAME) {
@@ -176,7 +182,7 @@ fn evaluate_pr_secrets(facts: &RepoFacts) -> RuleResult {
     let mut unevaluated: Vec<String> = Vec::new();
 
     for workflow_file in &facts.workflows {
-        if !workflow_has_pr_trigger(&workflow_file.workflow) {
+        if !workflow_has_review_trigger(&workflow_file.workflow) {
             continue;
         }
         match collect_pr_secret_references(workflow_file) {
@@ -195,13 +201,13 @@ fn evaluate_pr_secrets(facts: &RepoFacts) -> RuleResult {
         (true, true) => RuleResult::Pass,
         (true, false) => RuleResult::Skip {
             reason: format!(
-                "raw YAML unavailable for PR-triggered workflows: {}",
+                "raw YAML unavailable for PR or merge-group workflows: {}",
                 unevaluated.join(", ")
             ),
         },
         (false, _) => RuleResult::Fail {
             reason: format!(
-                "PR-triggered workflows must not access repository secrets \
+                "PR or merge-group workflows must not access repository secrets \
                  (`secrets.*`, `toJSON(secrets)`, `secrets: inherit`, …): {}",
                 summarize_examples(&offenders)
             ),
@@ -221,32 +227,81 @@ fn collect_pr_secret_references(workflow_file: &WorkflowFile) -> PrSecretScan {
     let Ok(parsed) = serde_yml::from_str::<serde_yml::Value>(raw) else {
         return PrSecretScan::Unevaluable;
     };
+    let Some(root) = parsed.as_mapping() else {
+        return PrSecretScan::Unevaluable;
+    };
     let mut refs = BTreeSet::new();
-    walk_secret_references(&parsed, &mut refs);
-    collect_secrets_inherit(&parsed, &mut refs);
+    let mut job_refs = BTreeSet::new();
+    for (key, value) in root {
+        if key.as_str() != Some("jobs") {
+            walk_secret_references(value, &mut refs);
+            continue;
+        }
+        let Some(jobs) = value.as_mapping() else {
+            return PrSecretScan::Unevaluable;
+        };
+        for (_, job) in jobs {
+            let condition = job.get("if").and_then(serde_yml::Value::as_str);
+            if excludes_review_events(&workflow_file.workflow, condition) {
+                continue;
+            }
+            walk_secret_references(job, &mut job_refs);
+            // Reusable calls can forward all secrets without an expression.
+            if job.get("uses").is_some()
+                && job.get("secrets").and_then(serde_yml::Value::as_str) == Some("inherit")
+            {
+                job_refs.insert("secrets: inherit".to_owned());
+            }
+        }
+    }
+    // The per-job token is already available as github.token. Keep reporting
+    // workflow-wide exposure and references in privileged pull_request_target jobs.
+    if workflow_file
+        .workflow
+        .triggers
+        .pull_request_target
+        .is_none()
+    {
+        job_refs.remove("secrets.GITHUB_TOKEN");
+    }
+    refs.extend(job_refs);
     PrSecretScan::Refs(refs)
 }
 
-/// Flags `jobs.<job>.secrets: inherit` on a reusable-workflow call, which
-/// forwards every secret to the callee with no `secrets.` expression in the
-/// YAML. This needs the `jobs.<job>` path — a step `with:` input or an `env:`
-/// entry that happens to be named `secrets`/`uses` must not count — so it
-/// navigates the parsed document rather than matching mappings anywhere.
-fn collect_secrets_inherit(parsed: &serde_yml::Value, refs: &mut BTreeSet<String>) {
-    let Some(jobs) = parsed.get("jobs").and_then(serde_yml::Value::as_mapping) else {
-        return;
+/// Recognise a small set of complete job guards. A substring match would
+/// incorrectly trust a disjunction or a comparison inside a quoted string.
+fn excludes_review_events(workflow: &Workflow, condition: Option<&str>) -> bool {
+    let Some(raw) = condition.map(str::trim) else {
+        return false;
     };
-    for (_, job) in jobs {
-        let Some(job) = job.as_mapping() else {
-            continue;
-        };
-        let is_reusable_call = job.get("uses").is_some();
-        let inherits_secrets =
-            job.get("secrets").and_then(serde_yml::Value::as_str) == Some("inherit");
-        if is_reusable_call && inherits_secrets {
-            refs.insert("secrets: inherit".to_owned());
+    let guard = raw
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .map_or(raw, str::trim);
+    let mut event_guard = false;
+    let mut main_guard = false;
+    for term in guard.split("&&").map(str::trim) {
+        match term {
+            "github.event_name == 'workflow_dispatch'" | "github.event_name == 'push'" => {
+                event_guard = true
+            }
+            "github.ref == 'refs/heads/main'" => main_guard = true,
+            "!github.event.repository.fork" => {}
+            _ => return false,
         }
     }
+    // A merged PR's closed event can use the base ref, as can PR target.
+    // Ordinary PRs use refs/pull/… and merge groups use temporary refs.
+    let triggers = &workflow.triggers;
+    event_guard
+        || (main_guard
+            && triggers.pull_request_target.is_none()
+            && triggers.pull_request.as_ref().is_none_or(|filter| {
+                filter
+                    .types
+                    .iter()
+                    .all(|kind| matches!(kind.as_str(), "opened" | "synchronize" | "reopened"))
+            }))
 }
 
 fn walk_secret_references(value: &serde_yml::Value, refs: &mut BTreeSet<String>) {
@@ -272,8 +327,10 @@ fn walk_secret_references(value: &serde_yml::Value, refs: &mut BTreeSet<String>)
     }
 }
 
-fn workflow_has_pr_trigger(workflow: &Workflow) -> bool {
-    workflow.triggers.pull_request.is_some() || workflow.triggers.pull_request_target.is_some()
+fn workflow_has_review_trigger(workflow: &Workflow) -> bool {
+    workflow.triggers.pull_request.is_some()
+        || workflow.triggers.pull_request_target.is_some()
+        || workflow.triggers.merge_group.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +386,13 @@ fn reports_check(facts: &RepoFacts, event: CheckEvent, check_name: &str) -> bool
                 .iter()
                 .any(|(key, job)| job.status_check_name(key) == Some(check_name))
     })
+}
+
+/// Only the standard aggregator has a known enforcement contract. A custom
+/// check or a missing event must never authorize a queued RS012 repair.
+pub(crate) fn queued_check_is_enforced(facts: &RepoFacts, context: &str) -> bool {
+    context == REQUIRED_CHECKS_JOB_NAME
+        && evaluate_required_checks_complete(facts) == RuleResult::Pass
 }
 
 fn evaluate_required_checks_complete(facts: &RepoFacts) -> RuleResult {
@@ -443,6 +507,13 @@ fn aggregator_job_problems(
         .find(|step| step_uses_action(step, REQUIRED_CHECKS_ACTION))
     {
         None => problems.push(format!("no step uses `{REQUIRED_CHECKS_ACTION}`")),
+        Some(step)
+            if step.condition.is_some() && !condition_is_always(step.condition.as_deref()) =>
+        {
+            problems.push(format!(
+                "the `{REQUIRED_CHECKS_ACTION}` step can be skipped"
+            ))
+        }
         Some(step) if !passes_full_needs_context(step) => problems.push(format!(
             "the `{REQUIRED_CHECKS_ACTION}` step must set `needs-context: ${{{{ toJSON(needs) }}}}`"
         )),
@@ -459,8 +530,9 @@ fn aggregator_job_problems(
     let downstream = gate_and_dependants(workflow, key);
     let unneeded = workflow
         .jobs
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .filter(|(_, job)| !excludes_review_events(workflow, job.condition.as_deref()))
+        .map(|(id, _)| id.as_str())
         .filter(|other| !downstream.contains(other) && !needed.contains(other))
         .map(|other| format!("`{other}`"))
         .collect::<Vec<_>>();

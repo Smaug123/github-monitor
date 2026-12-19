@@ -95,7 +95,7 @@ pub fn default_rules() -> Vec<Rule> {
         ),
         Rule::new(
             "WF006",
-            "No `secrets` references in PR-triggered workflows",
+            "No repository secrets in PR or merge-group jobs",
             RuleKind::Workflow(WorkflowCheck::NoPullRequestSecretReferences),
         ),
         Rule::new(
@@ -107,6 +107,16 @@ pub fn default_rules() -> Vec<Rule> {
             "NX002",
             "The flake has observable check coverage",
             RuleKind::File(FileCheck::NixFlakeHasCheck),
+        ),
+        Rule::new(
+            "NX003",
+            "Rust repositories do not use Magic Nix Cache",
+            RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust),
+        ),
+        Rule::new(
+            "NX004",
+            "PR and merge-group Nix builds use read-only Cachix",
+            RuleKind::Workflow(WorkflowCheck::ReadOnlyCachixForReviewBuilds),
         ),
         Rule::new(
             "ST001",

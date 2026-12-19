@@ -1792,11 +1792,13 @@ fn plan_ensure_required_status_check(
             ),
         };
     }
-    if crate::rules::default_branch_has_merge_queue(facts) {
+    if crate::rules::default_branch_has_merge_queue(facts)
+        && !crate::rules::queued_check_is_enforced(facts, context)
+    {
         return FixPlan::Rejected {
             reason: format!(
-                "a merge queue applies to the default branch, and automatic fixes for \
-                 `{context}` on merge-queue runs are disabled; require it manually"
+                "a merge queue applies to the default branch, but WF004 cannot verify \
+                 `{context}` on both pull requests and merge groups"
             ),
         };
     }
@@ -4170,8 +4172,88 @@ mod tests {
         assert!(reason.contains("block every merge"), "{reason}");
     }
 
+    fn queued_ci(yaml: &str) -> RepoFacts {
+        let mut facts = base_facts();
+        facts.workflows = vec![workflow_from_raw(".github/workflows/ci.yml", yaml)];
+        facts.rulesets = vec![ruleset_for_default_branch(
+            42,
+            "main protection",
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "type": "merge_queue",
+                    "parameters": {
+                        "merge_method": "SQUASH", "grouping_strategy": "ALLGREEN",
+                        "max_entries_to_build": 5, "max_entries_to_merge": 5,
+                        "min_entries_to_merge": 1, "min_entries_to_merge_wait_minutes": 5,
+                        "check_response_timeout_minutes": 240, "future": {"nested": 42}
+                    }
+                }))
+                .unwrap(),
+            ],
+        )];
+        facts
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn rs012_queued_fix_requires_an_enforcing_gate_on_both_events(
+            pr in proptest::bool::ANY,
+            queue in proptest::bool::ANY,
+            valid in proptest::bool::ANY,
+        ) {
+            let mut yaml = REPORTING_WORKFLOW_YAML.to_owned();
+            if !pr { yaml = yaml.replace("pull_request:", "pull_request_target:"); }
+            if queue { yaml = yaml.replace("  push:", "  merge_group:"); }
+            if !valid { yaml = yaml.replace("always()", "success()"); }
+            let fixes = plan_repo_fixes(&[rs012_rule()], &queued_ci(&yaml));
+            proptest::prop_assert_eq!(rs012_status(&fixes) == FixStatus::Planned, pr && queue && valid);
+        }
+    }
+
     #[test]
-    fn rs012_fix_rejected_when_a_merge_queue_is_enabled() {
+    fn rs012_preserves_the_queue_when_requiring_the_aggregator() {
+        let facts = queued_ci(&REPORTING_WORKFLOW_YAML.replace("  push:", "  merge_group:"));
+        let fixes = plan_repo_fixes(&[rs012_rule()], &facts);
+        assert_eq!(rs012_status(&fixes), FixStatus::Planned);
+        let payload = serde_json::to_string(&facts.rulesets[0]).unwrap();
+        let queue = serde_json::to_value(&facts.rulesets[0].rules[0]).unwrap();
+        let server = TestServer::spawn(vec![
+            ExpectedRequest::json(
+                "GET",
+                "/repos/example-org/repo/rulesets/42",
+                |_| {},
+                payload.clone(),
+            ),
+            ExpectedRequest::json(
+                "PUT",
+                "/repos/example-org/repo/rulesets/42",
+                move |body| {
+                    let json: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let rules = json["rules"].as_array().unwrap();
+                    assert_eq!(rules.len(), 2);
+                    assert_eq!(rules[0], queue);
+                    assert_eq!(
+                        rules[1]["parameters"]["required_status_checks"],
+                        serde_json::json!([
+                            {"context":"all-required-checks-complete","integration_id":15368}
+                        ])
+                    );
+                },
+                payload,
+            ),
+        ]);
+        let mut client = GitHubClient::with_base_url(
+            crate::github::client::GitHubToken::new("token"),
+            server.base_url(),
+        );
+        assert_eq!(
+            execute_repo_fixes(&mut client, &fixes)[0].status,
+            FixStatus::Applied
+        );
+    }
+
+    #[test]
+    fn rs012_fix_rejected_when_a_merge_queue_has_only_pr_coverage() {
         // A merge queue needs the check reported for `merge_group` runs too,
         // which this workflow does not trigger.
         let mut facts = base_facts();

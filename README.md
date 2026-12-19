@@ -89,6 +89,10 @@ Set `require_merge_queue = true` on a repository to require a merge queue on its
 
 Queue CI checks follow the active rulesets even when RS014 is omitted. Add `merge_group:` alongside `pull_request:` in CI, or use a separate workflow with the same enforcing job. Regenerate snapshots captured before merge-group support, as the old parser dropped this event.
 
+On queued branches, `--fix` only plans to require the Actions aggregator (RS012) if WF004 verifies it on both events, even when WF004 is disabled in the report. The gate action must be unconditional or use `always()`.
+
+WF004 and WF006 recognize simple job restrictions to pushes, manual runs and the main ref. They keep unfamiliar conditions in scope. A main-ref check alone does not exclude `pull_request_target` or a merged PR's `closed` event. WF006 permits the exact `secrets.GITHUB_TOKEN` reference inside ordinary PR and merge-group jobs. It still reports workflow-wide references and those in `pull_request_target` jobs. This check does not verify the token's effective permissions.
+
 The config also accepts an optional `disabled_rules` field listing rule IDs to skip for that repo:
 
 ```toml
@@ -260,11 +264,13 @@ The default rule set is currently fixed in code.
 | `WF001` | A workflow runs on default-branch pushes, or, when a queue is active, reports `all-required-checks-complete` on merge groups targeting that branch |
 | `WF002` | GitHub Actions and reusable workflow references are pinned to 40-character commit SHAs, and `docker://` actions to sha256 digests |
 | `WF003` | `pull_request_target` workflows do not use `actions/checkout` |
-| `WF004` | An `all-required-checks-complete` aggregator job reports on every pull request into the default branch and every required merge group, runs `if: always()`, directly needs every other job except those that depend on the aggregator (directly or transitively), and passes `needs-context: ${{ toJSON(needs) }}` to `check-required-lite` |
+| `WF004` | An `all-required-checks-complete` aggregator job reports on every pull request into the default branch and every required merge group, runs `if: always()`, directly needs every other job except downstream jobs and jobs restricted to non-review events, and passes `needs-context: ${{ toJSON(needs) }}` to `check-required-lite` |
 | `WF005` | No workflow uses the `workflow_run` trigger |
-| `WF006` | PR-triggered workflows do not access secrets (`secrets.*`, `toJSON(secrets)`, `secrets: inherit`) |
+| `WF006` | PR and merge-group jobs do not access custom secrets, dump the secrets context or inherit secrets |
 | `NX001` | `flake.nix` exists |
 | `NX002` | The flake has observable check coverage |
+| `NX003` | Repositories with a root `Cargo.toml` do not use `DeterminateSystems/magic-nix-cache-action` in any job. Other repositories skip this rule. |
+| `NX004` | Every PR or merge-group job running `nix build` configures read-only Cachix before the first build, in every language. |
 | `FL001` | `.envrc` exists |
 | `FL002` | `AGENTS.md` exists |
 | `FL003` | `CLAUDE.md` exists |
@@ -275,6 +281,22 @@ The default rule set is currently fixed in code.
 | `ST005` | `allow_rebase_merge = true` |
 | `ST009` | Repository visibility matches the `visibility` field in config |
 | `ST010` | `default_workflow_permissions = "read"` (GITHUB_TOKEN defaults to read-only) |
+
+### Read-only Cachix for review builds
+
+NX004 checks `pull_request`, `pull_request_target` and `merge_group` workflows. Each job that builds with Nix needs its own unconditional reader before its first build. For example, after installing Nix, use these steps for a public cache.
+
+```yaml
+- uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+  with:
+    name: smaug123
+    skipPush: true
+- run: nix build
+```
+
+Keep `authToken`, `signingKey` and explicit `cachix push` commands in a separate publishing job restricted to trusted events. Leave `skipAddingSubstituter` unset or false. The same simple push and dispatch guards as WF006 exclude publishing jobs and steps.
+
+The rule recognizes direct commands in workflow `run` blocks, including pipelines and command lists. It skips repositories without a matching build. It cannot inspect external scripts or reusable workflows, evaluate arbitrary shell or Actions expressions, or verify cache hits. Both rules are read-only. Use `disabled_rules` to turn either one off independently.
 
 ## Current Limitations
 

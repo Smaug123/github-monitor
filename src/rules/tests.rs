@@ -512,6 +512,10 @@ fn rule_kind_strategy() -> impl Strategy<Value = RuleKind> {
         path_fragment().prop_map(|path| RuleKind::File(FileCheck::FileExists { path })),
         Just(RuleKind::File(FileCheck::NixFlakeExists)),
         Just(RuleKind::File(FileCheck::NixFlakeHasCheck)),
+        Just(RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust)),
+        Just(RuleKind::Workflow(
+            WorkflowCheck::ReadOnlyCachixForReviewBuilds
+        )),
         (repo_setting_strategy(), setting_value_strategy()).prop_map(|(setting, expected)| {
             RuleKind::Setting(SettingCheck::RepoSettingMatch { setting, expected })
         }),
@@ -2255,6 +2259,8 @@ fn good_snapshot_matches_expected_default_rule_results() {
         ("FL003".to_owned(), "pass"),
         ("NX001".to_owned(), "pass"),
         ("NX002".to_owned(), "skip"),
+        ("NX003".to_owned(), "skip"),
+        ("NX004".to_owned(), "skip"),
         ("RS001".to_owned(), "pass"),
         ("RS004".to_owned(), "pass"),
         ("RS005".to_owned(), "pass"),
@@ -2302,6 +2308,8 @@ fn bad_snapshot_matches_expected_default_rule_results() {
         ("FL003".to_owned(), "fail"),
         ("NX001".to_owned(), "fail"),
         ("NX002".to_owned(), "fail"),
+        ("NX003".to_owned(), "skip"),
+        ("NX004".to_owned(), "skip"),
         ("RS001".to_owned(), "fail"),
         ("RS004".to_owned(), "fail"),
         ("RS005".to_owned(), "fail"),
@@ -3768,4 +3776,317 @@ proptest! {
         prop_assert_eq!(passes(WorkflowCheck::WorkflowExistsForDefaultBranch), eligible && correct_name);
         prop_assert_eq!(passes(WorkflowCheck::WorkflowHasRequiredChecksComplete), pr && eligible && correct_name && enforces);
     }
+}
+
+#[test]
+fn wf004_rejects_a_gate_action_that_can_be_skipped() {
+    let mut facts = queued_facts();
+    let mut step = check_required_lite_step();
+    step.condition = Some("github.event_name == 'pull_request'".into());
+    let mut file = required_checks_workflow(Some("always()"), vec![step]);
+    file.workflow.triggers.merge_group = Some(TriggerFilter::default());
+    facts.workflows.push(file);
+    assert!(matches!(
+        evaluate(
+            &RuleKind::Workflow(WorkflowCheck::WorkflowHasRequiredChecksComplete),
+            &facts
+        ),
+        RuleResult::Fail { .. }
+    ));
+}
+
+fn secret_check(trigger: &str, guard: &str, expr: &str) -> RuleResult {
+    let mut facts = base_facts();
+    let raw = format!(
+        "on: {trigger}\njobs:\n  release:\n    if: {guard}\n    runs-on: ubuntu-latest\n    steps:\n      - run: publish\n        env:\n          VALUE: ${{{{ {expr} }}}}\n"
+    );
+    facts.workflows = vec![workflow_from_raw("ci.yml", &raw)];
+    evaluate(
+        &RuleKind::Workflow(WorkflowCheck::NoPullRequestSecretReferences),
+        &facts,
+    )
+}
+
+#[test]
+fn wf006_checks_merge_groups_and_exempts_only_the_job_token() {
+    for event in ["pull_request", "merge_group", "[pull_request, merge_group]"] {
+        assert_eq!(
+            secret_check(event, "always()", "secrets.GITHUB_TOKEN"),
+            RuleResult::Pass
+        );
+        for expr in [
+            "secrets.GITHUB_TOKEN_EXTRA",
+            "secrets.GITHUB_TOKEN || secrets.OTHER",
+            "secrets[inputs.key]",
+            "toJSON(secrets)",
+        ] {
+            assert!(
+                matches!(
+                    secret_check(event, "always()", expr),
+                    RuleResult::Fail { .. }
+                ),
+                "{event}: {expr}"
+            );
+        }
+    }
+    assert!(matches!(
+        secret_check("pull_request_target", "always()", "secrets.GITHUB_TOKEN"),
+        RuleResult::Fail { .. }
+    ));
+}
+
+proptest! {
+    #[test]
+    fn wf006_excludes_only_proven_release_jobs(
+        (trigger, may_use_main) in prop::sample::select(vec![
+            ("[pull_request, merge_group, push]", false),
+            ("merge_group", false),
+            ("pull_request_target", true),
+            ("{pull_request: {types: [closed]}}", true),
+        ]),
+        (guard, reachable) in prop::sample::select(vec![
+            ("github.event_name == 'push' && github.ref == 'refs/heads/main'", Some(false)),
+            ("${{ !github.event.repository.fork && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}", Some(false)),
+            ("${{ !github.event.repository.fork && github.ref == 'refs/heads/main' }}", None),
+            ("github.event_name == 'push' || always()", Some(true)),
+            ("github.event_name == 'merge_group'", Some(true)),
+            ("always()", Some(true)),
+        ]),
+    ) {
+        let result = secret_check(trigger, guard, "secrets.NUGET_USER");
+        prop_assert_eq!(result == RuleResult::Pass, !reachable.unwrap_or(may_use_main));
+    }
+}
+
+#[test]
+fn wf004_does_not_require_a_push_only_job() {
+    let mut file = gate_for_event("[push, pull_request, merge_group]");
+    let mut cache = file.workflow.jobs["build-and-test"].clone();
+    cache.condition =
+        Some("${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}".into());
+    file.workflow.jobs.insert("save-cache".into(), cache);
+    let mut facts = queued_facts();
+    facts.workflows.push(file);
+    assert_eq!(
+        evaluate(
+            &RuleKind::Workflow(WorkflowCheck::WorkflowHasRequiredChecksComplete),
+            &facts
+        ),
+        RuleResult::Pass
+    );
+}
+
+fn cache_rule(id: &str, facts: &RepoFacts) -> RuleResult {
+    default_rules()
+        .into_iter()
+        .find(|rule| rule.id.as_str() == id)
+        .expect("cache rule in default catalog")
+        .evaluate(facts)
+        .result
+}
+
+#[test]
+fn nx003_reports_every_job_using_magic_nix_cache() {
+    let mut facts = base_facts();
+    facts.files_present.insert("Cargo.toml".to_owned());
+    facts.workflows = vec![workflow_from_raw(
+        ".github/workflows/publish.yml",
+        "on: push
+jobs:
+  publish:
+    steps:
+      - uses: cachix/cachix-action@v17
+      - uses: DeterminateSystems/magic-nix-cache-action@908b263ff629f4cc17666315b7fd3ec127c6244d
+  test:
+    steps:
+      - uses: determinatesystems/MAGIC-NIX-CACHE-ACTION@main
+",
+    )];
+    let RuleResult::Fail { reason } = cache_rule("NX003", &facts) else {
+        panic!("expected both jobs to fail");
+    };
+    assert!(reason.contains(".github/workflows/publish.yml"));
+    assert!(
+        reason.contains("job `publish`") && reason.contains("job `test`"),
+        "{reason}"
+    );
+}
+
+proptest! {
+    #[test]
+    fn nx003_is_specific_to_rust_and_the_magic_cache_action(
+        rust in any::<bool>(),
+        (action, forbidden) in prop::sample::select(vec![
+            ("DeterminateSystems/magic-nix-cache-action", true),
+            ("determinateSystems/magic-nix-cache-action", true),
+            ("DeterminateSystems/nix-installer-action", false),
+            ("DeterminateSystems/magic-nix-cache-action-fork", false),
+            ("other/magic-nix-cache-action", false),
+            ("Swatinem/rust-cache", false),
+        ]),
+        revision in identifier(),
+    ) {
+        let mut facts = base_facts();
+        facts.files_present.insert("tools/Cargo.toml".into());
+        if rust { facts.files_present.insert("Cargo.toml".into()); }
+        let yaml = format!(
+            "on: push\njobs:\n  build:\n    steps:\n      - run: echo DeterminateSystems/magic-nix-cache-action@v1\n      - uses: {action}@{revision}\n"
+        );
+        facts.workflows = vec![workflow_from_raw("ci.yml", &yaml)];
+        let result = cache_rule("NX003", &facts);
+        let expected = if !rust { "skip" } else if forbidden { "fail" } else { "pass" };
+        prop_assert_eq!(result_tag(&result), expected);
+    }
+}
+
+fn review_build(trigger: &str, steps: &str) -> WorkflowFile {
+    let yaml = format!("on: {trigger}\njobs:\n  vm-test:\n    steps:\n{steps}");
+    workflow_from_raw(".github/workflows/ci.yml", &yaml)
+}
+
+const PUBLIC_CACHIX: &str =
+    "      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866
+        with:
+          name: smaug123
+          skipPush: true
+";
+
+#[test]
+fn nx004_requires_a_reader_in_each_job_even_outside_rust() {
+    let mut facts = base_facts();
+    facts.workflows.push(review_build(
+        "[push, pull_request]",
+        &format!(
+            "{PUBLIC_CACHIX}      - run: nix build .#driver
+  uncached:
+    steps:
+      - uses: cachix/install-nix-action@v17
+      - run: nix build .#other
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - run: nix build
+"
+        ),
+    ));
+    let RuleResult::Fail { reason } = cache_rule("NX004", &facts) else {
+        panic!("expected the uncached PR job to fail");
+    };
+    assert!(
+        reason.contains(".github/workflows/ci.yml") && reason.contains("uncached"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("vm-test") && !reason.contains("publish"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn nx004_accepts_the_public_cache_before_multiple_builds() {
+    let mut facts = base_facts();
+    let builds =
+        "      - run: nix build --print-build-logs .#vm\n      - run: nix build .#server\n";
+    for trigger in ["pull_request", "merge_group", "pull_request_target"] {
+        facts.workflows = vec![review_build(trigger, &format!("{PUBLIC_CACHIX}{builds}"))];
+        assert_eq!(cache_rule("NX004", &facts), RuleResult::Pass);
+    }
+}
+
+#[test]
+fn nx004_skips_workflows_without_review_builds() {
+    let mut facts = base_facts();
+    facts.workflows = vec![
+        review_build("[push, workflow_dispatch]", "      - run: nix build\n"),
+        review_build(
+            "[pull_request, push]",
+            "      - run: |\n          # nix build\n          echo nix build\n          nix develop -c cargo build\n          nix buildable\n      - if: github.event_name == 'push'\n        run: nix build\n",
+        ),
+    ];
+    assert_eq!(result_tag(&cache_rule("NX004", &facts)), "skip");
+}
+
+proptest! {
+    #[test]
+    fn nx004_requires_read_only_setup_before_the_first_review_build(
+        trigger in prop::sample::select(vec!["pull_request", "merge_group", "[push, pull_request]"]),
+        before in any::<bool>(),
+        (inputs, reader) in prop::sample::select(vec![
+            ("name: smaug123, skipPush: true", true),
+            ("name: smaug123, skipPush: 'true', skipAddingSubstituter: false", true),
+            ("name: smaug123", false),
+            ("name: smaug123, skipPush: false", false),
+            ("name: smaug123, skipPush: true, skipAddingSubstituter: true", false),
+            ("name: smaug123, skipPush: true, authToken: hidden", false),
+            ("name: smaug123, skipPush: true, signingKey: hidden", false),
+            ("skipPush: true", false),
+        ]),
+        build in prop::sample::select(vec!["nix build", "nix  build .#foo", "set -eu\n          nix build -L", "cd server && nix build"]),
+    ) {
+        let cache = format!("      - uses: cachix/cachix-action@v17\n        with: {{{inputs}}}\n");
+        let run = format!("      - run: |\n          {build}\n");
+        let steps = if before { cache + &run } else { run + &cache };
+        let mut facts = base_facts();
+        facts.workflows.push(review_build(trigger, &steps));
+        let result = cache_rule("NX004", &facts);
+        let expected = if before && reader { "pass" } else { "fail" };
+        prop_assert_eq!(result_tag(&result), expected, "{:?}", result);
+    }
+}
+
+#[test]
+fn nx004_does_not_trust_a_conditional_reader_or_a_second_writer() {
+    let mut facts = base_facts();
+    let push_only = PUBLIC_CACHIX.replace(
+        "        with:",
+        "        if: github.event_name == 'push'\n        with:",
+    );
+    let writer = PUBLIC_CACHIX.replace("skipPush: true", "authToken: secret-value");
+    for setup in [push_only, format!("{PUBLIC_CACHIX}{writer}")] {
+        facts.workflows = vec![review_build(
+            "[push, pull_request]",
+            &format!("{setup}      - run: nix build\n"),
+        )];
+        let RuleResult::Fail { reason } = cache_rule("NX004", &facts) else {
+            panic!("expected failure for an unsafe or missing cache reader");
+        };
+        assert!(!reason.contains("secret-value"));
+    }
+}
+
+#[test]
+fn nx004_rejects_an_explicit_push_in_a_review_build() {
+    let mut facts = base_facts();
+    facts.workflows = vec![review_build(
+        "merge_group",
+        &format!(
+            "{PUBLIC_CACHIX}      - run: nix build --print-out-paths | cachix push smaug123\n"
+        ),
+    )];
+    assert!(matches!(
+        cache_rule("NX004", &facts),
+        RuleResult::Fail { .. }
+    ));
+}
+
+#[test]
+fn nx004_reports_both_credentials_and_missing_skip_push() {
+    let mut facts = base_facts();
+    facts.workflows = vec![review_build(
+        "pull_request",
+        "      - uses: cachix/cachix-action@v17
+        with:
+          name: smaug123
+          authToken: hidden
+      - run: nix build
+",
+    )];
+    let RuleResult::Fail { reason } = cache_rule("NX004", &facts) else {
+        panic!("expected the authenticated cache to fail");
+    };
+    assert!(
+        reason.contains("credentials") && reason.contains("skipPush"),
+        "{reason}"
+    );
+    assert!(!reason.contains("hidden"));
 }

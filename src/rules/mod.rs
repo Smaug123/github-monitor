@@ -24,6 +24,7 @@ pub use self::types::{
 pub use self::workflows::WorkflowCheck;
 pub(crate) use self::workflows::{
     action_reference_is_pinned, every_default_branch_pull_request_reports_check, is_commit_sha,
+    queued_check_is_enforced,
 };
 
 use crate::facts::RepoFacts;
