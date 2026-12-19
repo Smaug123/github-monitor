@@ -171,8 +171,10 @@ pub struct Ruleset {
     pub enforcement: RulesetEnforcement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditions: Option<RulesetConditions>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bypass_actors: Vec<BypassActor>,
+    /// GitHub hides this field without ruleset write access. Only an
+    /// explicit empty list establishes that nobody can bypass the rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_actors: Option<Vec<BypassActor>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RulesetRule>,
 }
@@ -189,15 +191,15 @@ pub struct UpdateRulesetRequest {
 }
 
 impl UpdateRulesetRequest {
-    pub fn from_ruleset(ruleset: &Ruleset) -> Self {
-        Self {
+    pub fn from_ruleset(ruleset: &Ruleset) -> Option<Self> {
+        Some(Self {
             name: ruleset.name.clone(),
             target: ruleset.target.clone(),
             enforcement: ruleset.enforcement.clone(),
             conditions: ruleset.conditions.clone(),
-            bypass_actors: ruleset.bypass_actors.clone(),
+            bypass_actors: ruleset.bypass_actors.clone()?,
             rules: ruleset.rules.clone(),
-        }
+        })
     }
 }
 
@@ -924,11 +926,11 @@ mod tests {
                     exclude: Vec::new(),
                 }),
             }),
-            bypass_actors: Vec::new(),
+            bypass_actors: Some(Vec::new()),
             rules: Vec::new(),
         };
 
-        let body = UpdateRulesetRequest::from_ruleset(&ruleset);
+        let body = UpdateRulesetRequest::from_ruleset(&ruleset).unwrap();
         let json: serde_json::Value = serde_json::to_value(&body).unwrap();
         let ref_name = &json["conditions"]["ref_name"];
 
@@ -1127,7 +1129,7 @@ mod tests {
 
         let ruleset: Ruleset =
             serde_json::from_value(response).expect("ruleset response must deserialize");
-        let body = serde_json::to_value(UpdateRulesetRequest::from_ruleset(&ruleset))
+        let body = serde_json::to_value(UpdateRulesetRequest::from_ruleset(&ruleset).unwrap())
             .expect("write body must serialize");
 
         let rules = body["rules"]

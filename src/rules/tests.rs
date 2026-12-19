@@ -267,7 +267,7 @@ fn ruleset_strategy() -> impl Strategy<Value = Ruleset> {
         ruleset_target_strategy(),
         ruleset_enforcement_strategy(),
         ruleset_conditions_strategy(),
-        proptest::collection::vec(bypass_actor_strategy(), 0..3),
+        proptest::option::of(proptest::collection::vec(bypass_actor_strategy(), 0..3)),
         proptest::collection::vec(ruleset_rule_strategy(), 0..4),
     )
         .prop_map(
@@ -636,7 +636,7 @@ fn active_branch_ruleset(rules: Vec<RulesetRule>) -> Ruleset {
                 exclude: Vec::new(),
             }),
         }),
-        bypass_actors: Vec::new(),
+        bypass_actors: Some(Vec::new()),
         rules,
     }
 }
@@ -2342,11 +2342,38 @@ fn bad_snapshot_matches_expected_default_rule_results() {
     assert_eq!(actual, expected);
 }
 
+proptest! {
+    #[test]
+    fn hidden_bypass_actors_never_count_as_an_empty_list(
+        hidden_first in any::<bool>(),
+        known_forbidden in any::<bool>(),
+    ) {
+        let mut facts = fully_covering_facts();
+        let mut hidden = serde_json::to_value(&facts.rulesets[0]).unwrap();
+        hidden.as_object_mut().unwrap().remove("bypass_actors");
+        let mut visible = hidden.clone();
+        visible["id"] = serde_json::json!(42);
+        visible["bypass_actors"] = if known_forbidden {
+            serde_json::json!([{"actor_type":"OrganizationAdmin","bypass_mode":"always"}])
+        } else {
+            serde_json::json!([])
+        };
+        facts.rulesets = vec![serde_json::from_value(visible).unwrap()];
+        let check = RuleKind::Ruleset(RulesetCheck::RulesetEnforcesAdmins);
+        let visible_result = evaluate(&check, &facts);
+        prop_assert_eq!(result_tag(&visible_result), if known_forbidden { "fail" } else { "pass" });
+        facts.rulesets.insert(usize::from(!hidden_first), serde_json::from_value(hidden).unwrap());
+        let result = evaluate(&check, &facts);
+        prop_assert_eq!(result_tag(&result), if known_forbidden { "fail" } else { "error" });
+        prop_assert!(legacy_protection_superseded_by_rulesets(&fully_covering_legacy(), &facts).is_err());
+    }
+}
+
 #[test]
 fn ruleset_enforces_admins_fails_when_admins_can_bypass() {
     let mut facts = base_facts();
     let mut ruleset = active_branch_ruleset(Vec::new());
-    ruleset.bypass_actors.push(BypassActor {
+    ruleset.bypass_actors.as_mut().unwrap().push(BypassActor {
         actor_id: Some(5),
         actor_type: BypassActorType::OrganizationAdmin,
         bypass_mode: BypassMode::Always,
@@ -2366,7 +2393,7 @@ fn ruleset_enforces_admins_fails_when_admins_can_bypass() {
 fn ruleset_enforces_admins_fails_when_repository_role_can_bypass() {
     let mut facts = base_facts();
     let mut ruleset = active_branch_ruleset(Vec::new());
-    ruleset.bypass_actors.push(BypassActor {
+    ruleset.bypass_actors.as_mut().unwrap().push(BypassActor {
         actor_id: Some(5),
         actor_type: BypassActorType::RepositoryRole,
         bypass_mode: BypassMode::Always,
@@ -2388,7 +2415,7 @@ fn ruleset_enforces_admins_errors_on_unknown_bypass_actor() {
     // fact: RS004 must not pass it silently. It reports Error, not Pass.
     let mut facts = base_facts();
     let mut ruleset = active_branch_ruleset(Vec::new());
-    ruleset.bypass_actors.push(BypassActor {
+    ruleset.bypass_actors.as_mut().unwrap().push(BypassActor {
         actor_id: Some(9),
         actor_type: BypassActorType::Unknown("EnterpriseOwner".to_owned()),
         bypass_mode: BypassMode::Always,
@@ -2409,12 +2436,12 @@ fn ruleset_enforces_admins_fails_when_admin_and_unknown_both_present() {
     // A definite forbidden bypass takes precedence over an unrecognised one.
     let mut facts = base_facts();
     let mut ruleset = active_branch_ruleset(Vec::new());
-    ruleset.bypass_actors.push(BypassActor {
+    ruleset.bypass_actors.as_mut().unwrap().push(BypassActor {
         actor_id: Some(9),
         actor_type: BypassActorType::Unknown("EnterpriseOwner".to_owned()),
         bypass_mode: BypassMode::Always,
     });
-    ruleset.bypass_actors.push(BypassActor {
+    ruleset.bypass_actors.as_mut().unwrap().push(BypassActor {
         actor_id: Some(5),
         actor_type: BypassActorType::OrganizationAdmin,
         bypass_mode: BypassMode::Always,
@@ -2440,7 +2467,7 @@ fn ruleset_enforces_admins_passes_with_only_permitted_bypass_actors() {
         BypassActorType::Integration,
         BypassActorType::DeployKey,
     ] {
-        ruleset.bypass_actors.push(BypassActor {
+        ruleset.bypass_actors.as_mut().unwrap().push(BypassActor {
             actor_id: Some(1),
             actor_type,
             bypass_mode: BypassMode::Always,
@@ -3464,11 +3491,15 @@ fn supersedes_rejects_lock_branch() {
 #[test]
 fn supersedes_rejects_enforce_admins_when_ruleset_allows_bypass() {
     let mut facts = fully_covering_facts();
-    facts.rulesets[0].bypass_actors.push(BypassActor {
-        actor_id: Some(1),
-        actor_type: BypassActorType::OrganizationAdmin,
-        bypass_mode: BypassMode::Always,
-    });
+    facts.rulesets[0]
+        .bypass_actors
+        .as_mut()
+        .unwrap()
+        .push(BypassActor {
+            actor_id: Some(1),
+            actor_type: BypassActorType::OrganizationAdmin,
+            bypass_mode: BypassMode::Always,
+        });
     let legacy = fully_covering_legacy();
 
     let reasons = legacy_protection_superseded_by_rulesets(&legacy, &facts).unwrap_err();
@@ -3485,11 +3516,15 @@ fn supersedes_rejects_enforce_admins_when_ruleset_has_unknown_bypass_actor() {
     // An unrecognised bypass-actor type means we cannot verify the ruleset
     // enforces admins, so we must refuse to delete the legacy protection.
     let mut facts = fully_covering_facts();
-    facts.rulesets[0].bypass_actors.push(BypassActor {
-        actor_id: Some(1),
-        actor_type: BypassActorType::Unknown("EnterpriseOwner".to_owned()),
-        bypass_mode: BypassMode::Always,
-    });
+    facts.rulesets[0]
+        .bypass_actors
+        .as_mut()
+        .unwrap()
+        .push(BypassActor {
+            actor_id: Some(1),
+            actor_type: BypassActorType::Unknown("EnterpriseOwner".to_owned()),
+            bypass_mode: BypassMode::Always,
+        });
     let legacy = fully_covering_legacy();
 
     let reasons = legacy_protection_superseded_by_rulesets(&legacy, &facts).unwrap_err();

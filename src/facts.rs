@@ -727,7 +727,7 @@ mod tests {
                     target,
                     enforcement,
                     conditions,
-                    bypass_actors,
+                    bypass_actors: Some(bypass_actors),
                     rules,
                 },
             )
@@ -977,7 +977,7 @@ mod tests {
                         exclude: Vec::new(),
                     }),
                 }),
-                bypass_actors: Vec::new(),
+                bypass_actors: Some(Vec::new()),
                 rules: vec![RulesetRule::RequiredStatusChecks(
                     RequiredStatusChecksParameters {
                         required_status_checks: vec![RequiredStatusCheck {
@@ -1098,7 +1098,7 @@ mod tests {
 
             let parsed: Ruleset =
                 serde_json::from_value(response.clone()).expect("decorated response deserializes");
-            let body = serde_json::to_value(UpdateRulesetRequest::from_ruleset(&parsed))
+            let body = serde_json::to_value(UpdateRulesetRequest::from_ruleset(&parsed).unwrap())
                 .expect("write body serializes");
 
             let input_rules = response["rules"].as_array().expect("response has rules");

@@ -80,6 +80,9 @@ pub(super) fn evaluate(rule: &RulesetCheck, facts: &RepoFacts) -> RuleResult {
                 Some(AdminBypassProblem::Forbidden(actor_type)) => RuleResult::Fail {
                     reason: format!("an active branch ruleset allows `{actor_type}` to bypass it"),
                 },
+                Some(AdminBypassProblem::Hidden) => RuleResult::Error {
+                    reason: "admin enforcement is unknown because GitHub omitted `bypass_actors` on an active branch ruleset. Verifying it requires ruleset write access.".to_owned(),
+                },
                 Some(AdminBypassProblem::Unrecognised(actor_type)) => RuleResult::Error {
                     reason: format!(
                         "an active branch ruleset has a bypass actor of unrecognised type \
@@ -251,6 +254,7 @@ fn classify_bypass_actor(actor: &BypassActor) -> BypassActorVerdict<'_> {
 /// definite forbidden actor takes precedence over a merely unrecognised one, so
 /// a concrete failure is reported even when both are present.
 enum AdminBypassProblem<'a> {
+    Hidden,
     Forbidden(&'static str),
     Unrecognised(&'a str),
 }
@@ -258,22 +262,25 @@ enum AdminBypassProblem<'a> {
 fn admin_bypass_problem<'a>(
     rulesets: impl IntoIterator<Item = &'a Ruleset>,
 ) -> Option<AdminBypassProblem<'a>> {
-    let mut unrecognised: Option<&'a str> = None;
-    for actor in rulesets
-        .into_iter()
-        .flat_map(|ruleset| ruleset.bypass_actors.iter())
-    {
-        match classify_bypass_actor(actor) {
-            BypassActorVerdict::Forbidden(name) => {
-                return Some(AdminBypassProblem::Forbidden(name));
+    let mut unknown = None;
+    for ruleset in rulesets {
+        let Some(actors) = &ruleset.bypass_actors else {
+            unknown.get_or_insert(AdminBypassProblem::Hidden);
+            continue;
+        };
+        for actor in actors {
+            match classify_bypass_actor(actor) {
+                BypassActorVerdict::Forbidden(name) => {
+                    return Some(AdminBypassProblem::Forbidden(name));
+                }
+                BypassActorVerdict::Unrecognised(name) => {
+                    unknown.get_or_insert(AdminBypassProblem::Unrecognised(name));
+                }
+                BypassActorVerdict::Permitted => {}
             }
-            BypassActorVerdict::Unrecognised(name) => {
-                unrecognised.get_or_insert(name);
-            }
-            BypassActorVerdict::Permitted => {}
         }
     }
-    unrecognised.map(AdminBypassProblem::Unrecognised)
+    unknown
 }
 
 fn evaluate_allowed_merge_methods(facts: &RepoFacts, required: &[MergeMethod]) -> RuleResult {
@@ -758,6 +765,9 @@ fn check_enforce_admins(
             "legacy `enforce_admins` is enabled but an active branch ruleset allows \
              `{actor_type}` to bypass it",
         )),
+        Some(AdminBypassProblem::Hidden) => reasons.push(
+            "legacy `enforce_admins` is enabled but GitHub omitted `bypass_actors` on an active branch ruleset".to_owned(),
+        ),
         Some(AdminBypassProblem::Unrecognised(actor_type)) => reasons.push(format!(
             "legacy `enforce_admins` is enabled but an active branch ruleset has a bypass \
              actor of unrecognised type `{actor_type}`; refusing to delete since admin \

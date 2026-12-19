@@ -1036,7 +1036,9 @@ fn apply_existing_ruleset_update(
 
     apply_queued_modifications(&mut ruleset.rules, queued);
 
-    let body = UpdateRulesetRequest::from_ruleset(&ruleset);
+    let body = UpdateRulesetRequest::from_ruleset(&ruleset).ok_or_else(|| {
+        format!("refusing to update ruleset `{name}` (id {id}) on `{repo}`: GitHub omitted `bypass_actors`")
+    })?;
     client
         .update_ruleset(repo, id, &body)
         .map(|_| ())
@@ -3271,7 +3273,7 @@ mod tests {
                     exclude: Vec::new(),
                 }),
             }),
-            bypass_actors: Vec::new(),
+            bypass_actors: Some(Vec::new()),
             rules,
         }
     }
@@ -3371,6 +3373,31 @@ mod tests {
         assert!(
             fixes.is_empty(),
             "expected no fixes (rule passes), got {fixes:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_bypass_actors_prevent_ruleset_replacement() {
+        let mut facts = base_facts();
+        facts.rulesets = vec![ruleset_for_default_branch(
+            42,
+            "main protection",
+            Vec::new(),
+        )];
+        let fixes = plan_repo_fixes(&[rs005_rule()], &facts);
+        let server = TestServer::spawn(vec![ExpectedRequest::json(
+            "GET",
+            "/repos/example-org/repo/rulesets/42",
+            |_| {},
+            r#"{"id":42,"name":"main protection","target":"branch","enforcement":"active","rules":[]}"#.to_owned(),
+        )]);
+        let mut client = GitHubClient::with_base_url(
+            crate::github::client::GitHubToken::new("token"),
+            server.base_url(),
+        );
+        let executed = execute_repo_fixes(&mut client, &fixes);
+        assert!(
+            matches!(&executed[0].status, FixStatus::Failed { reason } if reason.contains("bypass_actors"))
         );
     }
 
