@@ -30,7 +30,7 @@ const GITHUB_TOKEN_ENV: &str = "GITHUB_TOKEN";
 const GITHUB_APP_ID_ENV: &str = "GITHUB_APP_ID";
 const GITHUB_APP_PRIVATE_KEY_PATH_ENV: &str = "GITHUB_APP_PRIVATE_KEY_PATH";
 
-fn github_auth_from_env() -> Result<GitHubAuth, AppError> {
+fn github_auth_from_env(mode: ExecutionMode) -> Result<GitHubAuth, AppError> {
     let app_id = std::env::var(GITHUB_APP_ID_ENV).ok();
     let key_path = std::env::var(GITHUB_APP_PRIVATE_KEY_PATH_ENV).ok();
 
@@ -46,7 +46,7 @@ fn github_auth_from_env() -> Result<GitHubAuth, AppError> {
                 })?;
             let credentials = GitHubAppCredentials::from_pem(app_id, &pem)
                 .map_err(|source| AppError::InvalidGitHubAppPrivateKey { source })?;
-            Ok(GitHubAuth::app(credentials))
+            Ok(GitHubAuth::app(credentials, mode))
         }
         (Some(_), None) | (None, Some(_)) => Err(AppError::IncompleteGitHubAppCredentials),
         (None, None) => {
@@ -142,7 +142,7 @@ fn load_facts(config: &Config, snapshot_mode: &SnapshotMode) -> Result<Vec<RepoF
 }
 
 fn gather_facts_from_github(repos: &[RepoRef]) -> Result<Vec<RepoFacts>, AppError> {
-    let auth = github_auth_from_env()?;
+    let auth = github_auth_from_env(ExecutionMode::Plan)?;
     let mut client = GitHubClient::with_auth(auth);
     gather_facts_from_github_with_client(&mut client, repos)
 }
@@ -170,7 +170,7 @@ fn execute_fix_run(
     snapshot_mode: &SnapshotMode,
 ) -> Result<Vec<RepoReport>, AppError> {
     let repos = config.repo_refs();
-    let auth = github_auth_from_env()?;
+    let auth = github_auth_from_env(ExecutionMode::Execute)?;
     let mut client = GitHubClient::with_auth(auth);
     let initial_facts = gather_facts_from_github_with_client(&mut client, &repos)?;
     let planned_fixes = plan_repo_fix_batches(&initial_facts, &config.repos);

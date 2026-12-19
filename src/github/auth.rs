@@ -3,8 +3,9 @@ use std::time::SystemTime;
 
 use ureq::Agent;
 
+use crate::ExecutionMode;
 use crate::github::app_auth::{
-    AppAuthError, GitHubAppCredentials, InstallationId, InstallationToken,
+    AppAuthError, GitHubAppCredentials, InstallationId, InstallationToken, TokenScope,
     fetch_installation_token, lookup_installation_id, mint_jwt,
 };
 use crate::github::client::GitHubToken;
@@ -17,12 +18,13 @@ pub enum GitHubAuth {
 
 pub struct GitHubAppAuthState {
     credentials: GitHubAppCredentials,
+    mode: ExecutionMode,
     installations: HashMap<RepoRef, InstallationCacheEntry>,
 }
 
 struct InstallationCacheEntry {
     id: InstallationId,
-    token: InstallationToken,
+    tokens: HashMap<TokenScope, InstallationToken>,
 }
 
 impl GitHubAuth {
@@ -30,23 +32,34 @@ impl GitHubAuth {
         Self::Token(token)
     }
 
-    pub fn app(credentials: GitHubAppCredentials) -> Self {
+    pub fn app(credentials: GitHubAppCredentials, mode: ExecutionMode) -> Self {
         Self::App(GitHubAppAuthState {
             credentials,
+            mode,
             installations: HashMap::new(),
         })
+    }
+
+    // GitHub redacts bypass actors without write access. An ordinary
+    // audit accepts that limitation. A fix must preserve those actors.
+    pub(crate) fn ruleset_scope(&self) -> TokenScope {
+        match self {
+            Self::App(state) if state.mode == ExecutionMode::Execute => TokenScope::Administration,
+            _ => TokenScope::Audit,
+        }
     }
 
     pub(crate) fn resolve_bearer(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         agent: &Agent,
         api_base_url: &str,
         now: SystemTime,
     ) -> Result<String, AppAuthError> {
         match self {
             Self::Token(token) => Ok(token.as_bearer_header()),
-            Self::App(state) => state.resolve_bearer(repo, agent, api_base_url, now),
+            Self::App(state) => state.resolve_bearer(repo, scope, agent, api_base_url, now),
         }
     }
 }
@@ -55,14 +68,21 @@ impl GitHubAppAuthState {
     fn resolve_bearer(
         &mut self,
         repo: &RepoRef,
+        scope: TokenScope,
         agent: &Agent,
         api_base_url: &str,
         now: SystemTime,
     ) -> Result<String, AppAuthError> {
-        if let Some(entry) = self.installations.get(repo)
-            && !entry.token.needs_refresh(now)
+        if self.mode == ExecutionMode::Plan && scope != TokenScope::Audit {
+            return Err(AppAuthError::FixScopeInAudit);
+        }
+        if let Some(token) = self
+            .installations
+            .get(repo)
+            .and_then(|entry| entry.tokens.get(&scope))
+            && !token.needs_refresh(now)
         {
-            return Ok(format!("Bearer {}", entry.token.token));
+            return Ok(format!("Bearer {}", token.token));
         }
 
         let jwt = mint_jwt(&self.credentials, now)?;
@@ -70,17 +90,24 @@ impl GitHubAppAuthState {
             Some(id) => id,
             None => lookup_installation_id(agent, api_base_url, &jwt, repo)?,
         };
-        let installation_token =
-            fetch_installation_token(agent, api_base_url, &jwt, installation_id)?;
+        let installation_token = fetch_installation_token(
+            agent,
+            api_base_url,
+            &jwt,
+            installation_id,
+            &repo.name,
+            scope,
+        )?;
         let bearer = format!("Bearer {}", installation_token.token);
 
-        self.installations.insert(
-            repo.clone(),
-            InstallationCacheEntry {
+        self.installations
+            .entry(repo.clone())
+            .or_insert_with(|| InstallationCacheEntry {
                 id: installation_id,
-                token: installation_token,
-            },
-        );
+                tokens: HashMap::new(),
+            })
+            .tokens
+            .insert(scope, installation_token);
 
         Ok(bearer)
     }
@@ -160,6 +187,7 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
         let bearer = auth
             .resolve_bearer(
                 &repo,
+                TokenScope::Audit,
                 &agent,
                 "http://unused.invalid",
                 fixed_now(1_700_000_000),
@@ -173,6 +201,7 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
         let bearer = auth
             .resolve_bearer(
                 &other_repo,
+                TokenScope::Audit,
                 &agent,
                 "http://unused.invalid",
                 fixed_now(1_700_000_001),
@@ -192,12 +221,18 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
                 r#"{"token":"ghs_installation","expires_at":"2099-01-01T00:00:00Z"}"#,
             ),
         ]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
         let repo = RepoRef::new("owner", "repo");
 
         let bearer = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_700_000_000))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_700_000_000),
+            )
             .unwrap();
         assert_eq!(bearer, "Bearer ghs_installation");
 
@@ -207,6 +242,13 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
         assert_eq!(recorded[0].path, "/repos/owner/repo/installation");
         assert_eq!(recorded[1].method, "POST");
         assert_eq!(recorded[1].path, "/app/installations/42/access_tokens");
+        assert_eq!(
+            header_value(&recorded[1].headers, "content-type")
+                .as_deref()
+                .and_then(|value| value.split(';').next()),
+            Some("application/json"),
+        );
+        assert_eq!(recorded[1].body, audit_request("repo"));
         // The POST should authenticate with the same minted JWT we used for the lookup.
         assert_eq!(
             header_value(&recorded[0].headers, "authorization"),
@@ -225,15 +267,27 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
                 r#"{"token":"ghs_one","expires_at":"2099-01-01T00:00:00Z"}"#,
             ),
         ]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
         let repo = RepoRef::new("owner", "repo");
 
         let first = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_700_000_000))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_700_000_000),
+            )
             .unwrap();
         let second = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_700_000_100))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_700_000_100),
+            )
             .unwrap();
 
         assert_eq!(first, "Bearer ghs_one");
@@ -261,16 +315,28 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
                 r#"{"token":"ghs_second","expires_at":"2099-01-01T00:00:00Z"}"#,
             ),
         ]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
         let repo = RepoRef::new("owner", "repo");
 
         let first = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_000))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_000),
+            )
             .unwrap();
         // At t = 1_100, expires_at - now = 0s, well inside the renew margin.
         let second = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_100))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_100),
+            )
             .unwrap();
 
         assert_eq!(first, "Bearer ghs_first");
@@ -282,6 +348,8 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
         assert_eq!(recorded[1].path, "/app/installations/99/access_tokens");
         // Crucially, the second refresh skipped the installation lookup.
         assert_eq!(recorded[2].path, "/app/installations/99/access_tokens");
+        assert_eq!(recorded[1].body, audit_request("repo"));
+        assert_eq!(recorded[2].body, audit_request("repo"));
     }
 
     #[test]
@@ -294,20 +362,21 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
                 201,
                 r#"{"token":"ghs_a","expires_at":"2099-01-01T00:00:00Z"}"#,
             ),
-            ExpectedRequest::new("GET", "/repos/b/y/installation", 200, r#"{"id":2}"#),
+            ExpectedRequest::new("GET", "/repos/a/y/installation", 200, r#"{"id":1}"#),
             ExpectedRequest::new(
                 "POST",
-                "/app/installations/2/access_tokens",
+                "/app/installations/1/access_tokens",
                 201,
                 r#"{"token":"ghs_b","expires_at":"2099-01-01T00:00:00Z"}"#,
             ),
         ]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
 
         let bearer_a = auth
             .resolve_bearer(
                 &RepoRef::new("a", "x"),
+                TokenScope::Audit,
                 &agent,
                 &server.base_url(),
                 fixed_now(1_700_000_000),
@@ -315,7 +384,8 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
             .unwrap();
         let bearer_b = auth
             .resolve_bearer(
-                &RepoRef::new("b", "y"),
+                &RepoRef::new("a", "y"),
+                TokenScope::Audit,
                 &agent,
                 &server.base_url(),
                 fixed_now(1_700_000_000),
@@ -324,7 +394,141 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
 
         assert_eq!(bearer_a, "Bearer ghs_a");
         assert_eq!(bearer_b, "Bearer ghs_b");
-        assert_eq!(server.into_recorded().len(), 4);
+        let recorded = server.into_recorded();
+        assert_eq!(recorded[1].body, audit_request("x"));
+        assert_eq!(recorded[3].body, audit_request("y"));
+    }
+
+    #[test]
+    fn fix_permissions_are_never_reused_for_audit_reads() {
+        let server = TestServer::spawn(vec![
+            ExpectedRequest::new("GET", "/repos/org/repo/installation", 200, r#"{"id":42}"#),
+            ExpectedRequest::new(
+                "POST",
+                "/app/installations/42/access_tokens",
+                201,
+                r#"{"token":"read","expires_at":"2099-01-01T00:00:00Z"}"#,
+            ),
+            ExpectedRequest::new(
+                "POST",
+                "/app/installations/42/access_tokens",
+                201,
+                r#"{"token":"admin","expires_at":"2099-01-01T00:00:00Z"}"#,
+            ),
+        ]);
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Execute);
+        let agent = test_agent();
+        let repo = RepoRef::new("org", "repo");
+        for (scope, expected) in [
+            (TokenScope::Audit, "Bearer read"),
+            (auth.ruleset_scope(), "Bearer admin"),
+            (TokenScope::Audit, "Bearer read"),
+            (TokenScope::Administration, "Bearer admin"),
+        ] {
+            let bearer = auth
+                .resolve_bearer(&repo, scope, &agent, &server.base_url(), fixed_now(100))
+                .unwrap();
+            assert_eq!(bearer, expected);
+        }
+        let recorded = server.into_recorded();
+        assert_eq!(recorded[1].body, audit_request("repo"));
+        assert_eq!(
+            recorded[2].body,
+            serde_json::json!({
+                "repositories":["repo"], "permissions":{"administration":"write"}
+            })
+        );
+    }
+
+    #[test]
+    fn only_workflow_edits_request_workflow_write_access() {
+        use crate::github::client::{GitHubClient, NonRootRepoPath};
+        use crate::github::types::UpdateRepositoryFile;
+
+        let server = TestServer::spawn(vec![
+            ExpectedRequest::new("GET", "/repos/org/repo/installation", 200, r#"{"id":42}"#),
+            ExpectedRequest::new(
+                "POST",
+                "/app/installations/42/access_tokens",
+                201,
+                r#"{"token":"workflow","expires_at":"2099-01-01T00:00:00Z"}"#,
+            ),
+            ExpectedRequest::new(
+                "PUT",
+                "/repos/org/repo/contents/.github/workflows/ci.yml",
+                200,
+                "{}",
+            ),
+            ExpectedRequest::new(
+                "POST",
+                "/app/installations/42/access_tokens",
+                201,
+                r#"{"token":"contents","expires_at":"2099-01-01T00:00:00Z"}"#,
+            ),
+            ExpectedRequest::new("PUT", "/repos/org/repo/contents/.envrc", 201, "{}"),
+        ]);
+        let auth = GitHubAuth::app(test_credentials(), ExecutionMode::Execute);
+        let mut client = GitHubClient::with_auth_and_base_url(auth, server.base_url());
+        for path in [".github/workflows/ci.yml", ".envrc"] {
+            client
+                .update_file_contents(
+                    &RepoRef::new("org", "repo"),
+                    &NonRootRepoPath::new(path).unwrap(),
+                    &UpdateRepositoryFile {
+                        message: "edit".to_owned(),
+                        content: "YQ==".to_owned(),
+                        sha: None,
+                        branch: "topic".to_owned(),
+                    },
+                )
+                .unwrap();
+        }
+        let recorded = server.into_recorded();
+        for (index, token, permissions) in [
+            (
+                1,
+                "Bearer workflow",
+                serde_json::json!({"contents":"write","workflows":"write"}),
+            ),
+            (
+                3,
+                "Bearer contents",
+                serde_json::json!({"contents":"write"}),
+            ),
+        ] {
+            assert_eq!(
+                recorded[index].body,
+                serde_json::json!({
+                    "repositories":["repo"], "permissions":permissions
+                })
+            );
+            assert_eq!(
+                header_value(&recorded[index + 1].headers, "authorization").as_deref(),
+                Some(token)
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_audits_cannot_request_fix_tokens() {
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
+        assert_eq!(auth.ruleset_scope(), TokenScope::Audit);
+        for scope in [
+            TokenScope::Administration,
+            TokenScope::Contents,
+            TokenScope::Workflows,
+            TokenScope::ReadPullRequests,
+            TokenScope::WritePullRequests,
+        ] {
+            let result = auth.resolve_bearer(
+                &RepoRef::new("owner", "repo"),
+                scope,
+                &test_agent(),
+                "http://unused.invalid",
+                fixed_now(100),
+            );
+            assert!(matches!(result, Err(AppAuthError::FixScopeInAudit)));
+        }
     }
 
     #[test]
@@ -335,12 +539,18 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
             404,
             r#"{"message":"Not Found"}"#,
         )]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
         let repo = RepoRef::new("owner", "repo");
 
         let error = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_700_000_000))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_700_000_000),
+            )
             .unwrap_err();
 
         match error {
@@ -367,13 +577,19 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
                 r#"{"token":"ghs_recovered","expires_at":"2099-01-01T00:00:00Z"}"#,
             ),
         ]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
         let repo = RepoRef::new("owner", "repo");
 
         // First attempt: lookup succeeds, token fetch fails. Cache stays empty.
         let error = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_700_000_000))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_700_000_000),
+            )
             .unwrap_err();
         assert!(matches!(
             error,
@@ -382,7 +598,13 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
 
         // Second attempt: retries the full lookup + fetch sequence and succeeds.
         let bearer = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(1_700_000_001))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(1_700_000_001),
+            )
             .unwrap();
         assert_eq!(bearer, "Bearer ghs_recovered");
 
@@ -402,19 +624,31 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
                 r#"{"token":"ghs_long","expires_at":"1970-01-01T01:00:00Z"}"#,
             ),
         ]);
-        let mut auth = GitHubAuth::app(test_credentials());
+        let mut auth = GitHubAuth::app(test_credentials(), ExecutionMode::Plan);
         let agent = test_agent();
         let repo = RepoRef::new("owner", "repo");
 
         // First call at t=0; token expires at t=3600.
         let _ = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(0))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(0),
+            )
             .unwrap();
 
         // Second call at t = expires_at - margin - 1: still fresh; no refresh.
         let t = 3600 - INSTALLATION_TOKEN_RENEW_MARGIN_SECONDS - 1;
         let bearer = auth
-            .resolve_bearer(&repo, &agent, &server.base_url(), fixed_now(t))
+            .resolve_bearer(
+                &repo,
+                TokenScope::Audit,
+                &agent,
+                &server.base_url(),
+                fixed_now(t),
+            )
             .unwrap();
         assert_eq!(bearer, "Bearer ghs_long");
 
@@ -451,10 +685,18 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
         }
     }
 
+    fn audit_request(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "repositories": [name],
+            "permissions": {"administration": "read", "contents": "read"}
+        })
+    }
+
     struct RecordedRequest {
         method: String,
         path: String,
         headers: Vec<(String, String)>,
+        body: serde_json::Value,
     }
 
     struct TestServer {
@@ -540,15 +782,18 @@ pz5HgO77QkZ1RfS4q9KbofjdaZN2XyqYi03wT/BzsK9aopwBLPc4\n\
             }
         }
 
-        if content_length > 0 {
-            let mut body = vec![0_u8; content_length];
-            stream.read_exact(&mut body).unwrap();
-        }
+        let mut body = vec![0_u8; content_length];
+        stream.read_exact(&mut body).unwrap();
 
         RecordedRequest {
             method,
             path,
             headers,
+            body: if body.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            },
         }
     }
 }
