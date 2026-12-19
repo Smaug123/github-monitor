@@ -18,6 +18,8 @@ pub struct RepoConfig {
     pub name: String,
     #[serde(default)]
     pub visibility: Visibility,
+    #[serde(default)]
+    pub require_merge_queue: bool,
     pub disabled_rules: Option<Vec<String>>,
 }
 
@@ -106,14 +108,18 @@ mod tests {
             identifier(),
             identifier(),
             visibility_strategy(),
+            any::<bool>(),
             proptest::option::of(proptest::collection::vec(identifier(), 0..5)),
         )
-            .prop_map(|(owner, name, visibility, disabled_rules)| RepoConfig {
-                owner,
-                name,
-                visibility,
-                disabled_rules,
-            })
+            .prop_map(
+                |(owner, name, visibility, require_merge_queue, disabled_rules)| RepoConfig {
+                    owner,
+                    name,
+                    visibility,
+                    require_merge_queue,
+                    disabled_rules,
+                },
+            )
     }
 
     fn config_strategy() -> impl Strategy<Value = Config> {
@@ -135,6 +141,7 @@ mod tests {
             owner: "example-org".to_owned(),
             name: "example-repo".to_owned(),
             visibility: Visibility::Public,
+            require_merge_queue: false,
             disabled_rules: None,
         };
 

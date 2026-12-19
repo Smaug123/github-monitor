@@ -2373,6 +2373,7 @@ mod tests {
                 owner: "example-org".to_owned(),
                 name: "bad-repo".to_owned(),
                 visibility: Visibility::Private,
+                require_merge_queue: false,
                 disabled_rules: None,
             }),
             &facts,
@@ -2386,6 +2387,7 @@ mod tests {
             owner: "example-org".to_owned(),
             name: "bad-repo".to_owned(),
             visibility: Visibility::Private,
+            require_merge_queue: false,
             disabled_rules: Some(vec!["ST001".to_owned()]),
         };
         let fixes = plan_repo_fixes(&rules_for_repo(&config), &facts);
@@ -2402,6 +2404,7 @@ mod tests {
             owner: "example-org".to_owned(),
             name: "bad-repo".to_owned(),
             visibility: Visibility::Private,
+            require_merge_queue: false,
             disabled_rules: None,
         };
         let fixes = plan_repo_fixes(&rules_for_repo(&config), &facts);
