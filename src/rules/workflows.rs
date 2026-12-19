@@ -6,8 +6,8 @@ use crate::workflow::model::{ActionReference, Job, Step, WithValue, Workflow};
 
 use serde::{Deserialize, Serialize};
 
-use super::RuleResult;
 use super::glob::{branch_matches_filters, branch_pattern_matches};
+use super::{RuleResult, default_branch_has_merge_queue};
 
 const REQUIRED_CHECKS_JOB_NAME: &str = "all-required-checks-complete";
 const REQUIRED_CHECKS_ACTION: &str = "G-Research/common-actions/check-required-lite";
@@ -27,6 +27,18 @@ pub enum WorkflowCheck {
 pub(super) fn evaluate(rule: &WorkflowCheck, facts: &RepoFacts) -> RuleResult {
     match rule {
         WorkflowCheck::WorkflowExistsForDefaultBranch => {
+            if default_branch_has_merge_queue(facts) {
+                return if reports_check(facts, CheckEvent::MergeGroup, REQUIRED_CHECKS_JOB_NAME) {
+                    RuleResult::Pass
+                } else {
+                    RuleResult::Fail {
+                        reason: format!(
+                            "no workflow reports `{REQUIRED_CHECKS_JOB_NAME}` on merge groups targeting `{}`",
+                            facts.default_branch
+                        ),
+                    }
+                };
+            }
             let default_branch = facts.default_branch.to_string();
 
             if facts.workflows.iter().any(|workflow_file| {
@@ -264,23 +276,24 @@ fn workflow_has_pr_trigger(workflow: &Workflow) -> bool {
     workflow.triggers.pull_request.is_some() || workflow.triggers.pull_request_target.is_some()
 }
 
-/// GitHub's default activity types for `pull_request`. A workflow restricted to
-/// fewer may skip a head commit (e.g. without `synchronize`, a push to the pull
-/// request runs nothing), leaving that commit without the check.
-const DEFAULT_PULL_REQUEST_TYPES: [&str; 3] = ["opened", "synchronize", "reopened"];
+#[derive(Clone, Copy)]
+enum CheckEvent {
+    PullRequest,
+    MergeGroup,
+}
 
-/// Whether `workflow` runs on the head commit of every pull request into
-/// `branch`. That needs a `pull_request` trigger: `pull_request_target` runs on
-/// the base branch and reports nothing on the head commit. Its branch filter
-/// must admit `branch`, it must keep every default activity type, and it must
-/// have no path filter, because GitHub leaves a required check from a
-/// path-skipped workflow pending forever.
-fn runs_on_every_pull_request_into(workflow: &Workflow, branch: &str) -> bool {
-    workflow
-        .triggers
-        .pull_request
-        .as_ref()
-        .is_some_and(|filter| {
+impl CheckEvent {
+    // A path or activity filter can strand the required check on a PR head
+    // or the distinct merge-group SHA. pull_request_target covers neither.
+    fn covered_by(self, workflow: &Workflow, branch: &str) -> bool {
+        let (filter, required_types): (_, &[&str]) = match self {
+            Self::PullRequest => (
+                &workflow.triggers.pull_request,
+                &["opened", "synchronize", "reopened"],
+            ),
+            Self::MergeGroup => (&workflow.triggers.merge_group, &["checks_requested"]),
+        };
+        filter.as_ref().is_some_and(|filter| {
             filter.paths.is_empty()
                 && filter.paths_ignore.is_empty()
                 && branch_matches_filters(&filter.branches, branch)
@@ -289,10 +302,11 @@ fn runs_on_every_pull_request_into(workflow: &Workflow, branch: &str) -> bool {
                     .iter()
                     .any(|pattern| branch_pattern_matches(pattern, branch))
                 && (filter.types.is_empty()
-                    || DEFAULT_PULL_REQUEST_TYPES
+                    || required_types
                         .iter()
                         .all(|required| filter.types.iter().any(|kind| kind == required)))
         })
+    }
 }
 
 /// Whether some workflow reports a status check named `check_name` on the head
@@ -302,9 +316,13 @@ pub(crate) fn every_default_branch_pull_request_reports_check(
     facts: &RepoFacts,
     check_name: &str,
 ) -> bool {
+    reports_check(facts, CheckEvent::PullRequest, check_name)
+}
+
+fn reports_check(facts: &RepoFacts, event: CheckEvent, check_name: &str) -> bool {
     let default_branch = facts.default_branch.to_string();
     facts.workflows.iter().any(|workflow_file| {
-        runs_on_every_pull_request_into(&workflow_file.workflow, &default_branch)
+        event.covered_by(&workflow_file.workflow, &default_branch)
             && workflow_file
                 .workflow
                 .jobs
@@ -314,6 +332,16 @@ pub(crate) fn every_default_branch_pull_request_reports_check(
 }
 
 fn evaluate_required_checks_complete(facts: &RepoFacts) -> RuleResult {
+    let pr = evaluate_gate(facts, CheckEvent::PullRequest);
+    if pr == RuleResult::Pass && default_branch_has_merge_queue(facts) {
+        evaluate_gate(facts, CheckEvent::MergeGroup)
+    } else {
+        pr
+    }
+}
+
+// The PR and merge-group checks can be produced by separate workflows.
+fn evaluate_gate(facts: &RepoFacts, event: CheckEvent) -> RuleResult {
     let default_branch = facts.default_branch.to_string();
     let default_branch = default_branch.as_str();
     // A job is a candidate if either its key or its display name is the
@@ -333,7 +361,13 @@ fn evaluate_required_checks_complete(facts: &RepoFacts) -> RuleResult {
                 .map(move |(key, job)| {
                     (
                         workflow_file.path.as_str(),
-                        aggregator_job_problems(&workflow_file.workflow, key, job, default_branch),
+                        aggregator_job_problems(
+                            &workflow_file.workflow,
+                            key,
+                            job,
+                            default_branch,
+                            event,
+                        ),
                     )
                 })
         })
@@ -361,7 +395,7 @@ fn evaluate_required_checks_complete(facts: &RepoFacts) -> RuleResult {
 }
 
 /// Everything that stops job `key` from being an aggregator that enforces: its
-/// check must be reported on every pull request under the name the ruleset
+/// check must be reported for the requested event under the name the ruleset
 /// requires, it must run even when other jobs fail, it must need every job
 /// that is not downstream of it, and it must hand the gate action the full `needs`
 /// context, from which the action decides the check's result. Empty means the
@@ -371,6 +405,7 @@ fn aggregator_job_problems(
     key: &str,
     job: &Job,
     default_branch: &str,
+    event: CheckEvent,
 ) -> Vec<String> {
     let mut problems = Vec::new();
 
@@ -385,11 +420,13 @@ fn aggregator_job_problems(
         )),
     }
 
-    if !runs_on_every_pull_request_into(workflow, default_branch) {
+    if !event.covered_by(workflow, default_branch) {
+        let trigger = match event {
+            CheckEvent::PullRequest => "pull_request (opened, synchronize, reopened)",
+            CheckEvent::MergeGroup => "merge_group (checks_requested)",
+        };
         problems.push(format!(
-            "the workflow does not run on every pull request into `{default_branch}` (it needs a \
-             `pull_request` trigger with no path filter, a branch filter admitting \
-             `{default_branch}`, and every default activity type)"
+            "the workflow needs `{trigger}` coverage for `{default_branch}` without path filters"
         ));
     }
 

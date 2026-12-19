@@ -22,6 +22,8 @@ pub struct Triggers {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<TriggerFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group: Option<TriggerFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<TriggerFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request_target: Option<TriggerFilter>,
@@ -71,6 +73,7 @@ impl Triggers {
 
         for name in names {
             match name.as_str() {
+                "merge_group" => triggers.merge_group = Some(TriggerFilter::default()),
                 "push" => triggers.push = Some(TriggerFilter::default()),
                 "pull_request" => triggers.pull_request = Some(TriggerFilter::default()),
                 "pull_request_target" => {
@@ -89,6 +92,10 @@ impl Triggers {
 
     fn from_mapping(mapping: serde_yml::Mapping) -> Result<Self, String> {
         Ok(Self {
+            merge_group: parse_optional_default(
+                mapping_value(&mapping, "merge_group"),
+                "merge_group",
+            )?,
             push: parse_optional_default(mapping_value(&mapping, "push"), "push")?,
             pull_request: parse_optional_default(
                 mapping_value(&mapping, "pull_request"),
@@ -765,14 +772,23 @@ mod tests {
             proptest::option::of(trigger_filter_strategy()),
             proptest::option::of(trigger_filter_strategy()),
             proptest::option::of(trigger_filter_strategy()),
+            proptest::option::of(trigger_filter_strategy()),
             any::<bool>(),
             any::<bool>(),
         )
             .prop_map(
-                |(push, pull_request, pull_request_target, workflow_run, workflow_dispatch)| {
+                |(
+                    push,
+                    pull_request,
+                    merge_group,
+                    pull_request_target,
+                    workflow_run,
+                    workflow_dispatch,
+                )| {
                     Triggers {
                         push,
                         pull_request,
+                        merge_group,
                         pull_request_target,
                         workflow_run: workflow_run.then_some(WorkflowRun::default()),
                         workflow_dispatch: workflow_dispatch.then_some(WorkflowDispatch::default()),

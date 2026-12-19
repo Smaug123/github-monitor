@@ -810,6 +810,7 @@ mod tests {
             proptest::option::of(trigger_filter_strategy()),
             proptest::option::of(trigger_filter_strategy()),
             proptest::option::of(trigger_filter_strategy()),
+            proptest::option::of(trigger_filter_strategy()),
             any::<bool>(),
             any::<bool>(),
             proptest::collection::btree_map(
@@ -839,6 +840,7 @@ mod tests {
                     name,
                     push,
                     pull_request,
+                    merge_group,
                     pull_request_target,
                     workflow_run,
                     workflow_dispatch,
@@ -849,6 +851,7 @@ mod tests {
                         triggers: Triggers {
                             push,
                             pull_request,
+                            merge_group,
                             pull_request_target,
                             workflow_run: workflow_run.then_some(Default::default()),
                             workflow_dispatch: workflow_dispatch.then_some(Default::default()),
@@ -1012,6 +1015,7 @@ mod tests {
                             paths_ignore: Vec::new(),
                             types: Vec::new(),
                         }),
+                        merge_group: None,
                         pull_request_target: None,
                         workflow_run: None,
                         workflow_dispatch: None,
