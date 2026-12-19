@@ -288,9 +288,9 @@ The default rule set is currently fixed in code.
 | `NX002` | The flake has observable check coverage |
 | `NX003` | Repositories with a root `Cargo.toml` do not use `DeterminateSystems/magic-nix-cache-action` in any job. Other repositories skip this rule. |
 | `NX004` | Every PR or merge-group job running `nix build` configures read-only Cachix before the first build, in every language. |
+| `NX005` | .NET flakes include SDK 11. Older SDKs may coexist with it. |
 | `FL001` | `.envrc` exists |
 | `FL002` | `AGENTS.md` exists |
-| `FL003` | `CLAUDE.md` exists |
 | `ST001` | `allow_auto_merge = true` |
 | `ST002` | `delete_branch_on_merge = true` |
 | `ST003` | `allow_update_branch = true` |
@@ -301,6 +301,13 @@ The default rule set is currently fixed in code.
 | `ST010` | `default_workflow_permissions = "read"` (GITHUB_TOKEN defaults to read-only) |
 
 ### Read-only Cachix for review builds
+
+NX005 reads the root `flake.nix` and parses Nix syntax without evaluating the flake.
+It looks for SDK selections such as `pkgs.dotnet-sdk_11`, `pkgs.dotnetCorePackages.sdk_11_0`
+and `sdk_11_0_1xx` under `dotnetCorePackages`. Comments, string literals and runtime packages do not supply an SDK.
+Any matching reference counts, including one in a secondary shell. The rule cannot establish
+which SDK a shell selects at runtime or follow imports. A flake without recognizable .NET
+package references is skipped. Refresh old snapshots to include flake source.
 
 NX004 checks `pull_request`, `pull_request_target` and `merge_group` workflows. Each job that builds with Nix needs its own unconditional reader before its first build. For example, after installing Nix, use these steps for a public cache.
 
