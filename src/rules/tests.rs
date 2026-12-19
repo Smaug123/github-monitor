@@ -1760,7 +1760,7 @@ proptest! {
 
     /// WF004 must accept exactly the aggregators that enforce: reported on
     /// every pull request into the default branch under the name the ruleset
-    /// requires, run even when other jobs fail, needing every other job, and
+    /// requires, run even when other jobs fail, needing every required job, and
     /// handing the gate action the full `needs` context.
     #[test]
     fn wf004_passes_iff_the_aggregator_enforces_on_every_pull_request(
@@ -3717,6 +3717,26 @@ proptest! {
 }
 
 proptest! {
+    #[test]
+    fn wf004_allows_only_the_linkcheck_job_id_to_be_advisory(
+        id in prop::sample::select(vec!["linkcheck", "linkcheck-extra", "test"]),
+        required in any::<bool>(),
+        queued in any::<bool>(),
+    ) {
+        let mut facts = if queued { queued_facts() } else { base_facts() };
+        let mut file = gate_for_event("[pull_request, merge_group]");
+        let jobs = &mut file.workflow.jobs;
+        let mut extra = jobs["build-and-test"].clone();
+        extra.name = Some("linkcheck".to_owned());
+        jobs.insert(id.to_owned(), extra);
+        if required {
+            jobs.get_mut("all-required-checks-complete").unwrap().needs.push(id.to_owned());
+        }
+        facts.workflows.push(file);
+        let result = evaluate(&RuleKind::Workflow(WorkflowCheck::WorkflowHasRequiredChecksComplete), &facts);
+        prop_assert_eq!(result == RuleResult::Pass, required || id == "linkcheck");
+    }
+
     #[test]
     fn wf004_distinguishes_downstream_jobs_from_independent_checks(
         releases in 1..12usize,

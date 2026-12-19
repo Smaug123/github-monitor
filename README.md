@@ -108,6 +108,8 @@ Queue CI checks follow the active rulesets even when RS014 is omitted. Add `merg
 
 On queued branches, `--fix` only plans to require the Actions aggregator (RS012) if WF004 verifies it on both events, even when WF004 is disabled in the report. The gate action must be unconditional or use `always()`.
 
+WF004 allows the aggregator to omit the exact job ID `linkcheck` on pull requests and merge groups. This lets a repository report broken links without blocking merges when external sites are down. A repository can still include `linkcheck` in `needs` to require it. The job's display name has no effect on this exception.
+
 WF004 and WF006 recognize simple job restrictions to pushes, manual runs and the main ref. They keep unfamiliar conditions in scope. A main-ref check alone does not exclude `pull_request_target` or a merged PR's `closed` event. WF006 permits the exact `secrets.GITHUB_TOKEN` reference inside ordinary PR and merge-group jobs. It still reports workflow-wide references and those in `pull_request_target` jobs. This check does not verify the token's effective permissions.
 
 The config also accepts an optional `disabled_rules` field listing rule IDs to skip for that repo:
@@ -281,7 +283,7 @@ The default rule set is currently fixed in code.
 | `WF001` | A workflow runs on default-branch pushes, or, when a queue is active, reports `all-required-checks-complete` on merge groups targeting that branch |
 | `WF002` | GitHub Actions and reusable workflow references are pinned to 40-character commit SHAs, and `docker://` actions to sha256 digests |
 | `WF003` | `pull_request_target` workflows do not use `actions/checkout` |
-| `WF004` | An `all-required-checks-complete` aggregator job reports on every pull request into the default branch and every required merge group, runs `if: always()`, directly needs every other job except downstream jobs and jobs restricted to non-review events, and passes `needs-context: ${{ toJSON(needs) }}` to `check-required-lite` |
+| `WF004` | An `all-required-checks-complete` aggregator job reports on every pull request into the default branch and every required merge group, runs `if: always()`, directly needs every other job except `linkcheck`, downstream jobs and jobs restricted to non-review events, and passes `needs-context: ${{ toJSON(needs) }}` to `check-required-lite` |
 | `WF005` | No workflow uses the `workflow_run` trigger |
 | `WF006` | PR and merge-group jobs do not access custom secrets, dump the secrets context or inherit secrets |
 | `NX001` | `flake.nix` exists |

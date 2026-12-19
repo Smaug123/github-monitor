@@ -460,8 +460,8 @@ fn evaluate_gate(facts: &RepoFacts, event: CheckEvent) -> RuleResult {
 
 /// Everything that stops job `key` from being an aggregator that enforces: its
 /// check must be reported for the requested event under the name the ruleset
-/// requires, it must run even when other jobs fail, it must need every job
-/// that is not downstream of it, and it must hand the gate action the full `needs`
+/// requires, it must run even when other jobs fail, it must need every required
+/// review job, and it must hand the gate action the full `needs`
 /// context, from which the action decides the check's result. Empty means the
 /// job enforces.
 fn aggregator_job_problems(
@@ -533,6 +533,8 @@ fn aggregator_job_problems(
         .iter()
         .filter(|(_, job)| !excludes_review_events(workflow, job.condition.as_deref()))
         .map(|(id, _)| id.as_str())
+        // External sites can be down. Repositories choose whether to gate on this job.
+        .filter(|id| *id != "linkcheck")
         .filter(|other| !downstream.contains(other) && !needed.contains(other))
         .map(|other| format!("`{other}`"))
         .collect::<Vec<_>>();
