@@ -119,6 +119,11 @@ pub fn default_rules() -> Vec<Rule> {
             RuleKind::Workflow(WorkflowCheck::ReadOnlyCachixForReviewBuilds),
         ),
         Rule::new(
+            "NX005",
+            ".NET flakes include SDK 11",
+            RuleKind::File(FileCheck::DotnetSdk11),
+        ),
+        Rule::new(
             "ST001",
             "Auto-merge is enabled",
             RuleKind::Setting(SettingCheck::RepoSettingMatch {
@@ -205,13 +210,6 @@ pub fn default_rules() -> Vec<Rule> {
             "`AGENTS.md` exists",
             RuleKind::File(FileCheck::FileExists {
                 path: "AGENTS.md".to_owned(),
-            }),
-        ),
-        Rule::new(
-            "FL003",
-            "`CLAUDE.md` exists",
-            RuleKind::File(FileCheck::FileExists {
-                path: "CLAUDE.md".to_owned(),
             }),
         ),
     ]
