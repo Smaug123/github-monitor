@@ -1,3 +1,5 @@
+mod merge_settings;
+
 use std::fmt;
 #[cfg(test)]
 use std::io::{Read, Write};
@@ -199,7 +201,9 @@ impl GitHubClient {
     }
 
     pub fn get_repo(&mut self, repo: &RepoRef) -> Result<Repository, GitHubClientError> {
-        self.get_json(repo, &format!("{}/repos/{repo}", self.api_base_url))
+        let mut repository = self.get_json(repo, &format!("{}/repos/{repo}", self.api_base_url))?;
+        self.complete_merge_settings(repo, &mut repository);
+        Ok(repository)
     }
 
     pub fn list_rulesets(&mut self, repo: &RepoRef) -> Result<Vec<Ruleset>, GitHubClientError> {
