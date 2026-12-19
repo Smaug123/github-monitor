@@ -3653,3 +3653,30 @@ proptest! {
         prop_assert_eq!(rule.evaluate(&facts).result == RuleResult::Pass, expected);
     }
 }
+
+proptest! {
+    #[test]
+    fn wf004_distinguishes_downstream_jobs_from_independent_checks(
+        releases in 1..12usize,
+        independent in any::<bool>(),
+    ) {
+        let mut yaml = include_str!("../../.github/workflows/ci.yml").to_owned();
+        let mut parent = "all-required-checks-complete".to_owned();
+        for index in 0..releases {
+            let id = format!("release-{index}");
+            yaml.push_str(&format!("\n  {id}:\n    needs: [{parent}, build-and-test]\n    runs-on: ubuntu-latest\n    steps: [{{run: publish}}]\n"));
+            parent = id;
+        }
+        if independent {
+            yaml.push_str("  lint:\n    needs: build-and-test\n    runs-on: ubuntu-latest\n    steps: [{run: lint}]\n");
+        }
+        let mut facts = base_facts();
+        facts.workflows = vec![workflow_from_raw("ci.yml", &yaml)];
+        let result = evaluate(&RuleKind::Workflow(WorkflowCheck::WorkflowHasRequiredChecksComplete), &facts);
+        prop_assert_eq!(result == RuleResult::Pass, !independent);
+        if let RuleResult::Fail { reason } = result {
+            prop_assert!(reason.contains("lint"));
+            prop_assert!(!reason.contains("release-"));
+        }
+    }
+}

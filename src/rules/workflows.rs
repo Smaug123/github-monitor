@@ -362,8 +362,8 @@ fn evaluate_required_checks_complete(facts: &RepoFacts) -> RuleResult {
 
 /// Everything that stops job `key` from being an aggregator that enforces: its
 /// check must be reported on every pull request under the name the ruleset
-/// requires, it must run even when other jobs fail, it must need every other
-/// job in its workflow, and it must hand the gate action the full `needs`
+/// requires, it must run even when other jobs fail, it must need every job
+/// that is not downstream of it, and it must hand the gate action the full `needs`
 /// context, from which the action decides the check's result. Empty means the
 /// job enforces.
 fn aggregator_job_problems(
@@ -417,11 +417,14 @@ fn aggregator_job_problems(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
+    // A release may depend on the gate via another job, e.g. attestation.
+    // Requiring the reverse edge would make the workflow cyclic.
+    let downstream = gate_and_dependants(workflow, key);
     let unneeded = workflow
         .jobs
         .keys()
         .map(String::as_str)
-        .filter(|other| *other != key && !needed.contains(other))
+        .filter(|other| !downstream.contains(other) && !needed.contains(other))
         .map(|other| format!("`{other}`"))
         .collect::<Vec<_>>();
     if !unneeded.is_empty() {
@@ -432,6 +435,21 @@ fn aggregator_job_problems(
     }
 
     problems
+}
+
+fn gate_and_dependants<'a>(workflow: &'a Workflow, gate: &'a str) -> BTreeSet<&'a str> {
+    let mut downstream = BTreeSet::from([gate]);
+    loop {
+        let before = downstream.len();
+        for (key, job) in &workflow.jobs {
+            if job.needs.iter().any(|id| downstream.contains(id.as_str())) {
+                downstream.insert(key);
+            }
+        }
+        if downstream.len() == before {
+            return downstream;
+        }
+    }
 }
 
 /// Whether the step's `needs-context` input is `${{ toJSON(needs) }}`, up to
