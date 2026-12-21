@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +84,10 @@ pub struct RepoFacts {
     pub workflows: Vec<WorkflowFile>,
     /// Root flake source for static checks. None for absent flakes and old snapshots.
     pub flake_nix: Option<String>,
+    /// MSBuild inputs and version policies for static checks. Missing sources in
+    /// older snapshots can be distinguished from absent files via files_present.
+    #[serde(default)]
+    pub dotnet_files: BTreeMap<String, String>,
     pub files_present: BTreeSet<String>,
 }
 
@@ -126,6 +130,21 @@ pub fn gather_repo_facts(
         None
     };
     let workflows = fetch_workflows(client, &repo, &tree.tree)?;
+    let mut dotnet_files = BTreeMap::new();
+    for path in dotnet_shared_inputs(&files_present) {
+        dotnet_files.insert(path.to_owned(), fetch_text(client, &repo, path)?);
+    }
+
+    // A shared PackageReference already establishes applicability for every
+    // project in scope. Avoid a GitHub request per project in that case.
+    for project in dotnet_projects(&files_present) {
+        let shared = ancestor_files(&files_present, project, "Directory.Build.props")
+            .next()
+            .and_then(|path| dotnet_files.get(path));
+        if !shared.is_some_and(|xml| matches!(references_ngbv(xml), Ok(true))) {
+            dotnet_files.insert(project.to_owned(), fetch_text(client, &repo, project)?);
+        }
+    }
 
     Ok(RepoFacts {
         repo,
@@ -135,6 +154,7 @@ pub fn gather_repo_facts(
         default_branch,
         workflows,
         flake_nix,
+        dotnet_files,
         files_present,
     })
 }
@@ -199,6 +219,51 @@ fn fetch_rulesets(client: &mut GitHubClient, repo: &RepoRef) -> Result<Vec<Rules
 
     rulesets.sort_by_key(|ruleset| ruleset.id);
     Ok(rulesets)
+}
+
+pub(crate) fn dotnet_projects(files: &BTreeSet<String>) -> impl Iterator<Item = &str> {
+    files.iter().map(String::as_str).filter(|path| {
+        matches!(
+            Path::new(path).extension().and_then(|s| s.to_str()),
+            Some("csproj" | "fsproj" | "vbproj")
+        )
+    })
+}
+
+/// Search from the project directory up to the repository root, nearest first.
+pub(crate) fn ancestor_files<'a>(
+    files: &'a BTreeSet<String>,
+    project: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    Path::new(project)
+        .ancestors()
+        .skip(1)
+        .filter_map(move |dir| files.get(dir.join(name).to_str()?).map(String::as_str))
+}
+
+pub(crate) fn references_ngbv(xml: &str) -> Result<bool, roxmltree::Error> {
+    if !xml.to_ascii_lowercase().contains("nerdbank.gitversioning") {
+        return Ok(false);
+    }
+    let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}'))?;
+    Ok(doc.descendants().any(|node| {
+        node.tag_name().name() == "PackageReference"
+            && node
+                .attribute("Include")
+                .is_some_and(|id| id.trim().eq_ignore_ascii_case("Nerdbank.GitVersioning"))
+    }))
+}
+
+fn dotnet_shared_inputs(files: &BTreeSet<String>) -> BTreeSet<&str> {
+    let mut inputs = BTreeSet::new();
+    for project in dotnet_projects(files) {
+        for name in ["Directory.Build.props", "Directory.Build.targets"] {
+            inputs.extend(ancestor_files(files, project, name).next());
+        }
+        inputs.extend(ancestor_files(files, project, "version.json"));
+    }
+    inputs
 }
 
 fn fetch_text(client: &mut GitHubClient, repo: &RepoRef, path: &str) -> Result<String, FactsError> {
@@ -428,6 +493,33 @@ impl std::error::Error for SnapshotError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dotnet_inputs_follow_project_ancestors_and_ignore_unrelated_files() {
+        let files = [
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "version.json",
+            "src/Directory.Build.props",
+            "src/version.json",
+            "src/P/P.fsproj",
+            "src/P/Test.csproj",
+            "other/version.json",
+            "other/README.md",
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect();
+        assert_eq!(
+            dotnet_shared_inputs(&files),
+            BTreeSet::from([
+                "Directory.Build.targets",
+                "version.json",
+                "src/Directory.Build.props",
+                "src/version.json",
+            ])
+        );
+    }
 
     #[test]
     fn is_workflow_path_only_matches_top_level_yaml() {
@@ -901,6 +993,7 @@ mod tests {
             identifier(),
             proptest::collection::vec(workflow_file_strategy(), 0..3),
             proptest::option::of(any::<String>()),
+            proptest::collection::btree_map(identifier(), any::<String>(), 0..3),
             proptest::collection::btree_set("[./A-Za-z0-9_-]{1,40}", 0..10),
         )
             .prop_map(
@@ -913,6 +1006,7 @@ mod tests {
                     branch,
                     workflows,
                     flake_nix,
+                    dotnet_files,
                     files_present,
                 )| RepoFacts {
                     repo: RepoRef::new(owner, name),
@@ -922,6 +1016,7 @@ mod tests {
                     default_branch: BranchName::new(branch),
                     workflows,
                     flake_nix,
+                    dotnet_files,
                     files_present,
                 },
             )
@@ -1039,6 +1134,7 @@ mod tests {
                 },
             }],
             flake_nix: Some("{ }".to_owned()),
+            dotnet_files: BTreeMap::new(),
             files_present: BTreeSet::from([
                 ".github/workflows/ci.yml".to_owned(),
                 "flake.nix".to_owned(),

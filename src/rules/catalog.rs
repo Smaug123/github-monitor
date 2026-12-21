@@ -212,6 +212,11 @@ pub fn default_rules() -> Vec<Rule> {
                 path: "AGENTS.md".to_owned(),
             }),
         ),
+        Rule::new(
+            "FL004",
+            "Nerdbank.GitVersioning cloud variable exports are disabled",
+            RuleKind::File(FileCheck::NbgvExportsDisabled),
+        ),
     ]
 }
 

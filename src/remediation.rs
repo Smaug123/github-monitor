@@ -2258,6 +2258,7 @@ mod tests {
             default_branch: BranchName::new("main"),
             workflows: Vec::new(),
             flake_nix: None,
+            dotnet_files: Default::default(),
             files_present: BTreeSet::new(),
         }
     }

@@ -1,3 +1,5 @@
+mod nbgv;
+
 use serde::{Deserialize, Serialize};
 
 use crate::facts::RepoFacts;
@@ -10,6 +12,7 @@ pub enum FileCheck {
     NixFlakeExists,
     NixFlakeHasCheck,
     DotnetSdk11,
+    NbgvExportsDisabled,
 }
 
 pub(super) fn evaluate(rule: &FileCheck, facts: &RepoFacts) -> RuleResult {
@@ -23,6 +26,7 @@ pub(super) fn evaluate(rule: &FileCheck, facts: &RepoFacts) -> RuleResult {
                 }
             }
         }
+        FileCheck::NbgvExportsDisabled => nbgv::evaluate(facts),
         FileCheck::DotnetSdk11 => dotnet_sdk(facts),
         FileCheck::NixFlakeExists => {
             if facts.files_present.contains("flake.nix") {
