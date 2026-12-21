@@ -436,6 +436,7 @@ fn repo_facts_strategy() -> impl Strategy<Value = RepoFacts> {
                 default_branch: BranchName::new(default_branch),
                 workflows,
                 flake_nix,
+                dotnet_files: BTreeMap::new(),
                 files_present,
             },
         )
@@ -516,6 +517,7 @@ fn rule_kind_strategy() -> impl Strategy<Value = RuleKind> {
         Just(RuleKind::File(FileCheck::NixFlakeExists)),
         Just(RuleKind::File(FileCheck::NixFlakeHasCheck)),
         Just(RuleKind::File(FileCheck::DotnetSdk11)),
+        Just(RuleKind::File(FileCheck::NbgvExportsDisabled)),
         Just(RuleKind::Workflow(WorkflowCheck::NoMagicNixCacheInRust)),
         Just(RuleKind::Workflow(
             WorkflowCheck::ReadOnlyCachixForReviewBuilds
@@ -625,6 +627,7 @@ fn base_facts() -> RepoFacts {
         default_branch: BranchName::new("main"),
         workflows: Vec::new(),
         flake_nix: None,
+        dotnet_files: Default::default(),
         files_present: BTreeSet::new(),
     }
 }
@@ -908,6 +911,7 @@ proptest! {
             default_branch: BranchName::new(default_branch),
             workflows,
             flake_nix: None,
+        dotnet_files: Default::default(),
             files_present,
         };
 
@@ -2262,6 +2266,7 @@ fn good_snapshot_matches_expected_default_rule_results() {
     let expected = BTreeMap::from([
         ("FL001".to_owned(), "pass"),
         ("FL002".to_owned(), "pass"),
+        ("FL004".to_owned(), "skip"),
         ("NX001".to_owned(), "pass"),
         ("NX002".to_owned(), "skip"),
         ("NX003".to_owned(), "skip"),
@@ -2311,6 +2316,7 @@ fn bad_snapshot_matches_expected_default_rule_results() {
     let expected = BTreeMap::from([
         ("FL001".to_owned(), "fail"),
         ("FL002".to_owned(), "fail"),
+        ("FL004".to_owned(), "skip"),
         ("NX001".to_owned(), "fail"),
         ("NX002".to_owned(), "fail"),
         ("NX003".to_owned(), "skip"),
@@ -4212,5 +4218,137 @@ proptest! {
             let result = sdk_result(Some(&source));
             prop_assert_eq!(result_tag(&result), if major == 11 { "pass" } else { "fail" });
         }
+    }
+}
+
+const NBGV_PROPS: &str = r#"<Project><ItemGroup>
+    <PackageReference Include="Nerdbank.GitVersioning" Version="3.8.38-alpha" />
+</ItemGroup></Project>"#;
+
+fn nbgv_facts(files: &[(&str, &str)]) -> RepoFacts {
+    let mut facts = base_facts();
+    for (path, source) in files {
+        facts.files_present.insert((*path).to_owned());
+        facts
+            .dotnet_files
+            .insert((*path).to_owned(), (*source).to_owned());
+    }
+    facts
+}
+
+#[test]
+fn fl004_checks_siblings_outside_the_library_version_directory() {
+    let mut facts = nbgv_facts(&[
+        ("Directory.Build.props", NBGV_PROPS),
+        ("Lib/Lib.fsproj", "<Project/>"),
+        (
+            "Lib/version.json",
+            r#"{"version":"0.1","cloudBuild":{"setVersionVariables":false}}"#,
+        ),
+        ("Tests/Tests.fsproj", "<Project/>"),
+        ("App/App.csproj", "<Project/>"),
+    ]);
+    // The gatherer need not download projects already covered by shared props.
+    facts.dotnet_files.retain(|path, _| !path.ends_with("proj"));
+    let RuleResult::Fail { reason } = default_result("FL004", &facts) else {
+        panic!("two uncovered projects")
+    };
+    assert!(reason.contains("Tests/Tests.fsproj") && reason.contains("App/App.csproj"));
+    assert!(!reason.contains("Lib/Lib.fsproj"));
+    facts.files_present.insert("Directory.Build.targets".into());
+    facts.dotnet_files.insert(
+        "Directory.Build.targets".into(),
+        r#"<Project><Target Name="SetCloudBuildVersionVars" /></Project>"#.into(),
+    );
+    assert_eq!(default_result("FL004", &facts), RuleResult::Pass);
+    facts
+        .files_present
+        .insert("Tests/Directory.Build.targets".into());
+    facts.dotnet_files.insert(
+        "Tests/Directory.Build.targets".into(),
+        r#"<Project><!-- <Target Name="SetCloudBuildVersionVars" /> --></Project>"#.into(),
+    );
+    let RuleResult::Fail { reason } = default_result("FL004", &facts) else {
+        panic!("nearer targets shadow the override")
+    };
+    assert!(reason.contains("Tests/Tests.fsproj") && !reason.contains("App/App.csproj"));
+}
+
+#[test]
+fn fl004_requires_evidence_of_package_use_and_valid_configuration() {
+    let mut facts = nbgv_facts(&[
+        (
+            "P.csproj",
+            "<Project><!-- <PackageReference Include='Nerdbank.GitVersioning'/> --></Project>",
+        ),
+        ("version.json", "unrelated"),
+    ]);
+    assert_eq!(result_tag(&default_result("FL004", &facts)), "skip");
+    facts
+        .dotnet_files
+        .insert("P.csproj".into(), NBGV_PROPS.into());
+    for invalid in [
+        "{",
+        "[]",
+        r#"{"cloudBuild":{"setVersionVariables":"false"}}"#,
+    ] {
+        facts
+            .dotnet_files
+            .insert("version.json".into(), invalid.into());
+        assert_eq!(result_tag(&default_result("FL004", &facts)), "error");
+    }
+    facts.dotnet_files.remove("version.json");
+    assert_eq!(result_tag(&default_result("FL004", &facts)), "error");
+    facts.dotnet_files.clear();
+    assert_eq!(result_tag(&default_result("FL004", &facts)), "error");
+}
+
+proptest! {
+    #[test]
+    fn fl004_resolves_each_export_setting_independently(
+        parent_version in any::<bool>(), parent_all in any::<bool>(),
+        inherit in any::<bool>(), version in proptest::option::of(any::<bool>()),
+        all in proptest::option::of(any::<bool>()),
+    ) {
+        let parent = serde_json::json!({
+            "version": "1.0",
+            "cloudBuild": {"setVersionVariables": parent_version, "setAllVariables": parent_all}
+        });
+        let mut child = serde_json::json!({"version":"1.1","inherit":inherit,"cloudBuild":{}});
+        if let Some(v) = version {
+            child["cloudBuild"]["setVersionVariables"] = v.into();
+        }
+        if let Some(v) = all {
+            child["cloudBuild"]["setAllVariables"] = v.into();
+        }
+        let facts = nbgv_facts(&[
+            ("version.json", &parent.to_string()),
+            ("src/version.json", &child.to_string()),
+            ("src/sub/P.vbproj", NBGV_PROPS),
+        ]);
+        let enabled = version.unwrap_or(!inherit || parent_version) || all.unwrap_or(inherit && parent_all);
+        let result = default_result("FL004", &facts);
+        prop_assert_eq!(result_tag(&result), if enabled {"fail"} else {"pass"});
+        if let RuleResult::Fail {reason} = result {
+            prop_assert!(reason.contains("src/version.json"));
+        }
+    }
+}
+
+#[test]
+fn fl004_defaults_to_exporting_and_rejects_ineffective_overrides() {
+    for target in [
+        r#"<Target Name="SetCloudBuildVersionVars" Condition="false" />"#,
+        r#"<Target Name="SetCloudBuildVersionVars" /><Target Name="SetCloudBuildVersionVars"><Message Text="overridden" /></Target>"#,
+    ] {
+        let facts = nbgv_facts(&[
+            ("P.fsproj", NBGV_PROPS),
+            ("version.json", r#"{"version":"1.2"}"#),
+            (
+                "Directory.Build.targets",
+                &format!("<Project>{target}</Project>"),
+            ),
+        ]);
+        assert_eq!(result_tag(&default_result("FL004", &facts)), "fail");
     }
 }

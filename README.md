@@ -293,6 +293,7 @@ The default rule set is currently fixed in code.
 | `NX005` | .NET flakes include SDK 11. Older SDKs may coexist with it. |
 | `FL001` | `.envrc` exists |
 | `FL002` | `AGENTS.md` exists |
+| `FL004` | Projects using Nerdbank.GitVersioning disable cloud variable exports |
 | `ST001` | `allow_auto_merge = true` |
 | `ST002` | `delete_branch_on_merge = true` |
 | `ST003` | `allow_update_branch = true` |
@@ -302,7 +303,35 @@ The default rule set is currently fixed in code.
 | `ST009` | Repository visibility matches the `visibility` field in config |
 | `ST010` | `default_workflow_permissions = "read"` (GITHUB_TOKEN defaults to read-only) |
 
-### Read-only Cachix for review builds
+### Nerdbank.GitVersioning and parallel builds
+
+FL004 checks for a configuration that can cause concurrent MSBuild nodes to append to
+the same `$GITHUB_ENV` file. A build can succeed and still leave the runner unable
+to parse that file. The audit checks the configuration without running MSBuild.
+
+For projects that do not need the [cloud variables](https://github.com/dotnet/Nerdbank.GitVersioning/blob/main/docfx/docs/cloudbuild.md),
+add `"cloudBuild": { "setVersionVariables": false }` to the applicable `version.json`.
+Keep `setAllVariables` false or omitted. A library's version file does not cover sibling
+applications or tests. Projects with no version file still export variables by default.
+
+To disable the export for a whole directory tree, put this in `Directory.Build.targets`
+(or add the target to its existing `Project` element).
+
+```xml
+<Project>
+  <Target Name="SetCloudBuildVersionVars" />
+</Project>
+```
+
+FL004 looks for a literal `PackageReference` in each `.fsproj`, `.csproj` or `.vbproj`
+and its nearest `Directory.Build.props`. It recognizes the empty target in the nearest
+`Directory.Build.targets` and follows `inherit: true` in ancestor `version.json` files.
+It skips repositories without a matching reference. The check assumes standard MSBuild
+imports and strict JSON. It does not evaluate conditions or custom imports. Refresh
+older snapshots to capture these inputs. This rule is report-only because some
+workflows consume the exported variables.
+
+### .NET SDK in Nix flakes
 
 NX005 reads the root `flake.nix` and parses Nix syntax without evaluating the flake.
 It looks for SDK selections such as `pkgs.dotnet-sdk_11`, `pkgs.dotnetCorePackages.sdk_11_0`
@@ -310,6 +339,8 @@ and `sdk_11_0_1xx` under `dotnetCorePackages`. Comments, string literals and run
 Any matching reference counts, including one in a secondary shell. The rule cannot establish
 which SDK a shell selects at runtime or follow imports. A flake without recognizable .NET
 package references is skipped. Refresh old snapshots to include flake source.
+
+### Read-only Cachix for review builds
 
 NX004 checks `pull_request`, `pull_request_target` and `merge_group` workflows. Each job that builds with Nix needs its own unconditional reader before its first build. For example, after installing Nix, use these steps for a public cache.
 
