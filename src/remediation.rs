@@ -1615,6 +1615,10 @@ fn plan_rule_fix(facts: &RepoFacts, rule: &Rule, output: &RuleOutput) -> Option<
                 facts,
                 RulesetRule::parameterless(RulesetRuleType::RequiredLinearHistory),
             ),
+            RuleKind::Ruleset(RulesetCheck::RulesetPreventsForcePush) => plan_add_ruleset_rule(
+                facts,
+                RulesetRule::parameterless(RulesetRuleType::NonFastForward),
+            ),
             RuleKind::Ruleset(RulesetCheck::RulesetRestrictsDeletions) => {
                 plan_add_ruleset_rule(facts, RulesetRule::parameterless(RulesetRuleType::Deletion))
             }
@@ -3286,6 +3290,35 @@ mod tests {
             "Rulesets require linear history",
             RuleKind::Ruleset(RulesetCheck::RulesetRequiresLinearHistory),
         )
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn rs006_plans_only_the_missing_force_push_protection(
+            id in 1..=u64::MAX,
+            existing in proptest::sample::subsequence(vec![
+                RulesetRuleType::RequiredLinearHistory,
+                RulesetRuleType::Deletion,
+                RulesetRuleType::RequiredSignatures,
+            ], 0..=3),
+        ) {
+            let rs006 = [default_rules().into_iter().find(|r| r.id.as_str() == "RS006").unwrap()];
+            let mut facts = base_facts();
+            let rules = existing.into_iter().map(RulesetRule::parameterless).collect();
+            facts.rulesets.push(ruleset_for_default_branch(id, "main", rules));
+
+            let fixes = plan_repo_fixes(&rs006, &facts);
+            let protection = RulesetRule::parameterless(RulesetRuleType::NonFastForward);
+            proptest::prop_assert_eq!(fixes.len(), 1);
+            proptest::prop_assert_eq!(&fixes[0].plan, &FixPlan::Effect(FixEffect::AddRulesetRules {
+                repo: facts.repo.clone(),
+                target: PlannedRulesetTarget::Existing { id, name: "main".to_owned() },
+                rules: vec![protection.clone()],
+            }));
+
+            facts.rulesets[0].rules.push(protection);
+            proptest::prop_assert!(plan_repo_fixes(&rs006, &facts).is_empty());
+        }
     }
 
     #[test]

@@ -277,7 +277,7 @@ The default rule set is currently fixed in code.
 | `RS002` | An active branch ruleset requires the `ci` status check |
 | `RS004` | Organization admins and repository roles cannot bypass active branch rulesets |
 | `RS005` | Active branch rulesets require linear history |
-| `RS006` | Active branch rulesets prevent force pushes |
+| `RS006` | Active branch rulesets prevent force pushes. `--fix` adds `non_fast_forward` to the sole matching ruleset or to the one `RS001` creates. |
 | `RS007` | The repo uses rulesets instead of legacy branch protection |
 | `RS014` | An active ruleset requires a merge queue on the default branch (opt-in) |
 | `WF001` | A workflow runs on default-branch pushes, or, when a queue is active, reports `all-required-checks-complete` on merge groups targeting that branch |
